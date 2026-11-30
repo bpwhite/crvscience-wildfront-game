@@ -30,8 +30,9 @@ pub use sim_engine::{
     HeadlessMatch, MatchReplayFile, RecordedActionStep, SimAction, SimEntity, TurnTelemetryPoint,
 };
 pub use tournament::{
-    build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
-    export_balance_scorecard_json, run_102_round_robin, scorecard_to_csv, scorecard_to_json,
-    ArchetypeStanding, BalanceScorecard, ContinentBalanceRow, LineageBalanceRow, MatchSummaryRow,
-    TournamentReport,
+    audit_deck_list, build_balance_scorecard, build_tournament_deck, deck_audit_to_csv,
+    deck_audit_to_json, export_balance_scorecard_csv, export_balance_scorecard_json,
+    export_deck_audit_csv, export_deck_audit_json, run_102_round_robin, scorecard_to_csv,
+    scorecard_to_json, ArchetypeStanding, BalanceScorecard, CombatClassMixRow,
+    ContinentBalanceRow, DeckAuditSummary, LineageBalanceRow, MatchSummaryRow, TournamentReport,
 };

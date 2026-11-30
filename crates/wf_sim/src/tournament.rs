@@ -650,32 +650,227 @@ pub fn scorecard_to_csv(sc: &BalanceScorecard) -> String {
     lines.join("\n") + "\n"
 }
 
-pub fn export_balance_scorecard_json(
+fn write_export_file(
     path: impl AsRef<std::path::Path>,
-    sc: &BalanceScorecard,
+    contents: String,
+    kind_label: &str,
 ) -> Result<(), String> {
     if let Some(parent) = path.as_ref().parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating scorecard directory: {e}"))?;
+                .map_err(|e| format!("Failed creating {kind_label} directory: {e}"))?;
         }
     }
-    std::fs::write(path, scorecard_to_json(sc))
-        .map_err(|e| format!("Failed writing scorecard JSON: {e}"))
+    std::fs::write(path, contents).map_err(|e| format!("Failed writing {kind_label}: {e}"))
+}
+
+pub fn export_balance_scorecard_json(
+    path: impl AsRef<std::path::Path>,
+    sc: &BalanceScorecard,
+) -> Result<(), String> {
+    write_export_file(path, scorecard_to_json(sc), "scorecard JSON")
 }
 
 pub fn export_balance_scorecard_csv(
     path: impl AsRef<std::path::Path>,
     sc: &BalanceScorecard,
 ) -> Result<(), String> {
-    if let Some(parent) = path.as_ref().parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed creating scorecard directory: {e}"))?;
+    write_export_file(path, scorecard_to_csv(sc), "scorecard CSV")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CombatClassMixRow {
+    pub combat_class: String,
+    pub total_copies: u32,
+    pub total_points: u32,
+    pub avg_ehp: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeckAuditSummary {
+    pub schema_version: String,
+    pub engine_version: String,
+    pub deck_name: String,
+    pub origin: String,
+    pub primary_biotype: String,
+    pub secondary_biotype: String,
+    pub is_pure_biotype: bool,
+    pub is_legal: bool,
+    pub total_cards: u16,
+    pub points_used: u16,
+    pub point_budget: u16,
+    pub points_remaining: i32,
+    pub max_actions_per_turn: u8,
+    pub total_ehp: f32,
+    pub mean_ehp_per_point: f32,
+    pub bio_unit_ratio_pct: f32,
+    pub violations: Vec<String>,
+    pub combat_class_mix: Vec<CombatClassMixRow>,
+}
+
+/// Audits a `DeckList` against a compiled `RosterManifest`, computing legality,
+/// logistics caps, total/efficiency EHP, and per-class composition mix.
+pub fn audit_deck_list(roster: &RosterManifest, deck: &DeckList) -> DeckAuditSummary {
+    let validation = deck.validate_against(roster);
+    let lookup = roster.index_by_key();
+
+    let mut class_acc: BTreeMap<String, (u32, u32, f32)> = BTreeMap::new();
+    let mut total_ehp = 0.0_f32;
+    let mut bio_unit_copies = 0_u32;
+    let mut total_copies = 0_u32;
+
+    for entry in &deck.entries {
+        if entry.quantity == 0 {
+            continue;
+        }
+        let qty = u32::from(entry.quantity);
+        total_copies += qty;
+        if let Some(&card) = lookup.get(entry.card_key.as_str()) {
+            let ehp = f32::from(card.combat_ehp_tenths) * 0.1 * (qty as f32);
+            let pts = u32::from(card.deck_points) * qty;
+            total_ehp += ehp;
+            if matches!(
+                card.combat_class,
+                CombatClass::Light | CombatClass::Medium | CombatClass::Heavy | CombatClass::Support | CombatClass::Medic
+            ) {
+                bio_unit_copies += qty;
+            }
+            let label = format!("{:?}", card.combat_class);
+            let row = class_acc.entry(label).or_insert((0, 0, 0.0));
+            row.0 += qty;
+            row.1 += pts;
+            row.2 += ehp;
         }
     }
-    std::fs::write(path, scorecard_to_csv(sc))
-        .map_err(|e| format!("Failed writing scorecard CSV: {e}"))
+
+    let combat_class_mix = class_acc
+        .into_iter()
+        .map(|(combat_class, (copies, pts, ehp_sum))| CombatClassMixRow {
+            combat_class,
+            total_copies: copies,
+            total_points: pts,
+            avg_ehp: if copies > 0 { ehp_sum / (copies as f32) } else { 0.0 },
+        })
+        .collect();
+
+    let mean_ehp_per_point = if validation.points_used > 0 {
+        total_ehp / f32::from(validation.points_used)
+    } else {
+        0.0
+    };
+    let bio_unit_ratio_pct = if total_copies > 0 {
+        (bio_unit_copies as f32 * 100.0) / (total_copies as f32)
+    } else {
+        0.0
+    };
+
+    DeckAuditSummary {
+        schema_version: "1.0".to_string(),
+        engine_version: "3.4.1".to_string(),
+        deck_name: deck.deck_name.clone(),
+        origin: format!("{:?}", deck.faction),
+        primary_biotype: format!("{:?}", deck.primary_faction),
+        secondary_biotype: format!("{:?}", deck.secondary_faction),
+        is_pure_biotype: deck.is_pure_biotype(),
+        is_legal: validation.is_legal,
+        total_cards: validation.total_cards,
+        points_used: validation.points_used,
+        point_budget: deck.point_budget,
+        points_remaining: validation.points_remaining,
+        max_actions_per_turn: validation.max_actions_per_turn,
+        total_ehp,
+        mean_ehp_per_point,
+        bio_unit_ratio_pct,
+        violations: validation.violations,
+        combat_class_mix,
+    }
+}
+
+pub fn deck_audit_to_json(audit: &DeckAuditSummary) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"schema_version\": \"{}\",\n  \"engine_version\": \"{}\",\n  \"deck_name\": \"{}\",\n",
+        json_escape_str(&audit.schema_version),
+        json_escape_str(&audit.engine_version),
+        json_escape_str(&audit.deck_name)
+    ));
+    out.push_str(&format!(
+        "  \"origin\": \"{}\",\n  \"primary_biotype\": \"{}\",\n  \"secondary_biotype\": \"{}\",\n  \"is_pure_biotype\": {},\n  \"is_legal\": {},\n",
+        json_escape_str(&audit.origin),
+        json_escape_str(&audit.primary_biotype),
+        json_escape_str(&audit.secondary_biotype),
+        audit.is_pure_biotype,
+        audit.is_legal
+    ));
+    out.push_str(&format!(
+        "  \"total_cards\": {},\n  \"points_used\": {},\n  \"point_budget\": {},\n  \"points_remaining\": {},\n  \"max_actions_per_turn\": {},\n  \"total_ehp\": {:.2},\n  \"mean_ehp_per_point\": {:.4},\n  \"bio_unit_ratio_pct\": {:.2},\n",
+        audit.total_cards,
+        audit.points_used,
+        audit.point_budget,
+        audit.points_remaining,
+        audit.max_actions_per_turn,
+        audit.total_ehp,
+        audit.mean_ehp_per_point,
+        audit.bio_unit_ratio_pct
+    ));
+    out.push_str("  \"violations\": [");
+    for (i, v) in audit.violations.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&format!("\"{}\"", json_escape_str(v)));
+    }
+    out.push_str("],\n  \"combat_class_mix\": [\n");
+    for (i, r) in audit.combat_class_mix.iter().enumerate() {
+        let comma = if i + 1 < audit.combat_class_mix.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"combat_class\": \"{}\", \"total_copies\": {}, \"total_points\": {}, \"avg_ehp\": {:.2}}}{}\n",
+            json_escape_str(&r.combat_class),
+            r.total_copies,
+            r.total_points,
+            r.avg_ehp,
+            comma
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+pub fn deck_audit_to_csv(audit: &DeckAuditSummary) -> String {
+    let mut lines = Vec::with_capacity(1 + audit.combat_class_mix.len());
+    lines.push("deck_name,origin,primary_biotype,secondary_biotype,is_legal,points_used,max_actions_per_turn,combat_class,total_copies,total_points,avg_ehp".to_string());
+    for r in &audit.combat_class_mix {
+        lines.push(format!(
+            "{},{},{},{},{},{},{},{},{},{},{:.2}",
+            csv_escape_cell(&audit.deck_name),
+            csv_escape_cell(&audit.origin),
+            csv_escape_cell(&audit.primary_biotype),
+            csv_escape_cell(&audit.secondary_biotype),
+            audit.is_legal,
+            audit.points_used,
+            audit.max_actions_per_turn,
+            csv_escape_cell(&r.combat_class),
+            r.total_copies,
+            r.total_points,
+            r.avg_ehp
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_deck_audit_json(
+    path: impl AsRef<std::path::Path>,
+    audit: &DeckAuditSummary,
+) -> Result<(), String> {
+    write_export_file(path, deck_audit_to_json(audit), "deck audit JSON")
+}
+
+pub fn export_deck_audit_csv(
+    path: impl AsRef<std::path::Path>,
+    audit: &DeckAuditSummary,
+) -> Result<(), String> {
+    write_export_file(path, deck_audit_to_csv(audit), "deck audit CSV")
 }
 
 #[cfg(test)]
@@ -744,5 +939,36 @@ mod tests {
         assert_eq!(csv.lines().count(), 18);
         assert!(csv.contains("lineage,Mammal,"));
         assert!(csv.contains("continent,Australia,"));
+    }
+
+    #[test]
+    fn audit_deck_list_computes_legality_ehp_and_class_mix() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/compiled/master_roster.ron"),
+        )
+        .expect("read master_roster.ron");
+        let roster: RosterManifest = ron::from_str(&raw).expect("parse master_roster.ron");
+
+        let deck = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Australia,
+            OrganismFaction::Mammal,
+            OrganismFaction::Bird,
+        );
+        let audit = audit_deck_list(&roster, &deck);
+        assert!(audit.is_legal);
+        assert!(audit.points_used <= 250);
+        assert!(audit.total_ehp > 0.0);
+        assert!(audit.bio_unit_ratio_pct > 0.0);
+        assert!(!audit.combat_class_mix.is_empty());
+
+        let json = deck_audit_to_json(&audit);
+        assert!(json.contains("\"is_legal\": true"));
+        assert!(json.contains("\"combat_class_mix\": ["));
+
+        let csv = deck_audit_to_csv(&audit);
+        assert!(csv.lines().count() >= 3);
+        assert!(csv.contains("Australia,Mammal,Bird,true"));
     }
 }

@@ -23,8 +23,9 @@ use ron::ser::{to_string_pretty, PrettyConfig};
 use wf_core::{OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
-    build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
-    export_balance_scorecard_json, run_102_round_robin, AiDifficulty, HeadlessMatch,
+    audit_deck_list, build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
+    export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
+    run_102_round_robin, AiDifficulty, HeadlessMatch,
 };
 
 #[derive(Parser)]
@@ -80,6 +81,19 @@ enum Commands {
         max_rounds: u32,
         #[arg(long, default_value_t = false)]
         roster_only: bool,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Audit a 250-point two-faction tournament deck for legality, logistics readiness, EHP/pt, and class mix
+    AuditDeck {
+        #[arg(long, default_value = "Australia")]
+        origin: String,
+        #[arg(long, default_value = "Mammal")]
+        primary: String,
+        #[arg(long, default_value = "Bird")]
+        secondary: String,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -241,6 +255,49 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_balance_scorecard_csv(cp, &sc).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported balance scorecard CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditDeck {
+            origin,
+            primary,
+            secondary,
+            export_json,
+            export_csv,
+        } => {
+            let orig = OriginAllegiance::from_label(&origin)?;
+            let prim = OrganismFaction::from_label(&primary)?;
+            let sec = OrganismFaction::from_label(&secondary)?;
+            let deck = build_tournament_deck(&roster, orig, prim, sec);
+            let audit = audit_deck_list(&roster, &deck);
+            println!(
+                "=== WILDFRONT v3.4.1 DECK AUDIT ({} / {}+{}) ===",
+                audit.origin, audit.primary_biotype, audit.secondary_biotype
+            );
+            println!(
+                "Legal: {} | Cards: {} | Points: {}/{} ({} rem) | Max Actions: {} | Total EHP: {:.1} ({:.2}/pt) | Bio Ratio: {:.1}%",
+                audit.is_legal,
+                audit.total_cards,
+                audit.points_used,
+                audit.point_budget,
+                audit.points_remaining,
+                audit.max_actions_per_turn,
+                audit.total_ehp,
+                audit.mean_ehp_per_point,
+                audit.bio_unit_ratio_pct
+            );
+            for r in &audit.combat_class_mix {
+                println!(
+                    "  [{:<18}] copies={:>2} pts={:>3} avg_EHP={:>5.1}",
+                    r.combat_class, r.total_copies, r.total_points, r.avg_ehp
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_deck_audit_json(jp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported deck audit JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_deck_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported deck audit CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {
