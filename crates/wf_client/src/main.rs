@@ -234,6 +234,7 @@ struct WildfrontApp {
     end_turn_confirm_open: bool,
     command_palette_open: bool,
     command_palette_query: String,
+    command_palette_idx: usize,
 }
 
 fn board_pan_bounds(map: &wf_core::BattleHexMap) -> (f32, f32, f32, f32) {
@@ -436,22 +437,198 @@ struct PaletteCommandResult {
     quickload: bool,
     export_scorecard_json: bool,
     export_scorecard_csv: bool,
+    export_deck_audit_json: bool,
+    export_deck_audit_csv: bool,
+}
+
+#[derive(Clone, Copy)]
+enum WfPaletteAction {
+    OpenCodex,
+    OpenDeckBuilder,
+    OpenStlStudio,
+    OpenDbManager,
+    OpenMapEditor,
+    OpenReplayTheater,
+    OpenDiceRoller,
+    SelectScenario(ScenarioId),
+    SetSkyPreset(u8),
+    ResetCamera,
+    Quicksave,
+    Quickload,
+    ExportScorecardJson,
+    ExportScorecardCsv,
+    ExportDeckAuditJson,
+    ExportDeckAuditCsv,
+}
+
+fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction) {
+    match act {
+        WfPaletteAction::OpenCodex => res.open_codex = true,
+        WfPaletteAction::OpenDeckBuilder => res.open_deck_builder = true,
+        WfPaletteAction::OpenStlStudio => res.open_stl_studio = true,
+        WfPaletteAction::OpenDbManager => res.open_db_manager = true,
+        WfPaletteAction::OpenMapEditor => res.open_map_editor = true,
+        WfPaletteAction::OpenReplayTheater => res.open_replay_theater = true,
+        WfPaletteAction::OpenDiceRoller => res.open_dice_roller = true,
+        WfPaletteAction::SelectScenario(sid) => res.select_scenario = Some(sid),
+        WfPaletteAction::SetSkyPreset(mode) => res.set_sky_preset = Some(mode),
+        WfPaletteAction::ResetCamera => res.reset_camera = true,
+        WfPaletteAction::Quicksave => res.quicksave = true,
+        WfPaletteAction::Quickload => res.quickload = true,
+        WfPaletteAction::ExportScorecardJson => res.export_scorecard_json = true,
+        WfPaletteAction::ExportScorecardCsv => res.export_scorecard_csv = true,
+        WfPaletteAction::ExportDeckAuditJson => res.export_deck_audit_json = true,
+        WfPaletteAction::ExportDeckAuditCsv => res.export_deck_audit_csv = true,
+    }
 }
 
 fn draw_command_palette_modal(
     root_ui: &mut egui::Ui,
     is_open: &mut bool,
     query: &mut String,
+    selected_idx: &mut usize,
 ) -> PaletteCommandResult {
     let mut res = PaletteCommandResult::default();
     if !*is_open {
         return res;
     }
     let ctx = root_ui.ctx().clone();
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
         *is_open = false;
         return res;
     }
+
+    let q = query.trim().to_ascii_lowercase();
+    let matches = |hay: &str| -> bool {
+        q.is_empty()
+            || q.split_whitespace()
+                .all(|tok| hay.to_ascii_lowercase().contains(tok))
+    };
+
+    let mut items: Vec<(&'static str, String, WfPaletteAction)> = Vec::with_capacity(24);
+    let candidates: &[(&str, &str, WfPaletteAction)] = &[
+        (
+            "open field manual codex rules f1",
+            "[Panel] Open Field Manual Codex (F1)",
+            WfPaletteAction::OpenCodex,
+        ),
+        (
+            "open 250pt deck builder b",
+            "[Panel] Open 250-Pt Deck Builder (B)",
+            WfPaletteAction::OpenDeckBuilder,
+        ),
+        (
+            "studio 3d print stl export f8",
+            "[Studio 1] 3D Print .STL Studio (F8)",
+            WfPaletteAction::OpenStlStudio,
+        ),
+        (
+            "studio unit model database manager sqlite f2",
+            "[Studio 2] Unit & Model Database Manager (F2)",
+            WfPaletteAction::OpenDbManager,
+        ),
+        (
+            "studio 3d hex map scenario editor f3",
+            "[Studio 3] 3D Hex Map & Scenario Studio (F3)",
+            WfPaletteAction::OpenMapEditor,
+        ),
+        (
+            "studio replay telemetry theater ehp f4",
+            "[Studio 4] Replay & EHP Telemetry Theater (F4)",
+            WfPaletteAction::OpenReplayTheater,
+        ),
+        (
+            "studio combat dice simulator roller r",
+            "[Studio 5] Combat Dice Simulator (R)",
+            WfPaletteAction::OpenDiceRoller,
+        ),
+    ];
+    for &(kw, lbl, act) in candidates {
+        if matches(kw) || matches(lbl) {
+            items.push(("panel", lbl.to_string(), act));
+        }
+    }
+    for (idx, sid) in ScenarioId::ALL.iter().copied().enumerate() {
+        let lbl = format!("[Scenario {}] {}", idx + 1, sid.title());
+        if matches(&lbl) {
+            items.push(("scenario", lbl, WfPaletteAction::SelectScenario(sid)));
+        }
+    }
+    for (mode, lbl) in [
+        (0u8, "[Sky 1] Clear Daylight (Auto Storm R30+)"),
+        (1u8, "[Sky 2] Dusk Tactical"),
+        (2u8, "[Sky 3] Orbital Fallout Storm"),
+        (3u8, "[Sky 4] Night Bio-Luminescence"),
+    ] {
+        if matches(lbl) {
+            items.push(("sky", lbl.to_string(), WfPaletteAction::SetSkyPreset(mode)));
+        }
+    }
+    for (kw, lbl, act) in [
+        (
+            "reset camera tactical overview home c",
+            "[Camera] Reset Tactical Overview (Home / C)",
+            WfPaletteAction::ResetCamera,
+        ),
+        (
+            "quicksave save match ron f5",
+            "[Save] Quicksave Match (F5)",
+            WfPaletteAction::Quicksave,
+        ),
+        (
+            "quickload load match ron f9",
+            "[Save] Quickload Match (F9)",
+            WfPaletteAction::Quickload,
+        ),
+        (
+            "export faction lineage ehp win-rate balance scorecard json",
+            "[Analytics] Export Faction/Lineage Balance Scorecard (.JSON)",
+            WfPaletteAction::ExportScorecardJson,
+        ),
+        (
+            "export faction lineage ehp win-rate balance scorecard csv",
+            "[Analytics] Export Faction/Lineage Balance Scorecard (.CSV)",
+            WfPaletteAction::ExportScorecardCsv,
+        ),
+        (
+            "audit active p1 deck legality ehp class mix export json",
+            "[Analytics] Audit Active P1 Deck & Export (.JSON)",
+            WfPaletteAction::ExportDeckAuditJson,
+        ),
+        (
+            "audit active p1 deck legality ehp class mix export csv",
+            "[Analytics] Audit Active P1 Deck & Export (.CSV)",
+            WfPaletteAction::ExportDeckAuditCsv,
+        ),
+    ] {
+        if matches(kw) || matches(lbl) {
+            items.push(("util", lbl.to_string(), act));
+        }
+    }
+
+    if items.is_empty() {
+        *selected_idx = 0;
+    } else {
+        if *selected_idx >= items.len() {
+            *selected_idx = items.len() - 1;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            *selected_idx = (*selected_idx + 1) % items.len();
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            *selected_idx = if *selected_idx == 0 {
+                items.len() - 1
+            } else {
+                *selected_idx - 1
+            };
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            apply_wf_palette_action(&mut res, items[*selected_idx].2);
+            *is_open = false;
+            return res;
+        }
+    }
+
     let mut open = *is_open;
     let mut close_now = false;
     egui::Window::new("⌘ Quick-Command Palette (Ctrl+K)")
@@ -470,119 +647,40 @@ fn draw_command_palette_modal(
         .show(&ctx, |ui| {
             ui.set_min_width(500.0);
             ui.set_max_width(540.0);
+            let prev_q = query.clone();
             let resp = ui.add(
                 egui::TextEdit::singleline(query)
                     .id_salt("wf_command_palette_input")
                     .desired_width(f32::INFINITY)
-                    .hint_text("Jump to Codex, Deck Builder, 5 Studios, Scenarios 1-5, Sky Presets, Camera, Quicksave/Load..."),
+                    .hint_text("Jump to Codex, Deck Builder, 5 Studios, Scenarios 1-5, Sky Presets, Audits (Up/Down + Enter)..."),
             );
             resp.request_focus();
+            if *query != prev_q {
+                *selected_idx = 0;
+            }
             ui.separator();
 
-            let q = query.trim().to_ascii_lowercase();
-            let matches = |hay: &str| -> bool {
-                q.is_empty()
-                    || q.split_whitespace()
-                        .all(|tok| hay.to_ascii_lowercase().contains(tok))
-            };
-
             egui::ScrollArea::vertical().max_height(340.0).show(ui, |ui| {
-                if matches("open field manual codex rules f1")
-                    && ui.button("[Panel] Open Field Manual Codex (F1)").clicked()
-                {
-                    res.open_codex = true;
-                    close_now = true;
-                }
-                if matches("open 250pt deck builder b")
-                    && ui.button("[Panel] Open 250-Pt Deck Builder (B)").clicked()
-                {
-                    res.open_deck_builder = true;
-                    close_now = true;
-                }
-                ui.separator();
-                if matches("studio 3d print stl export f8")
-                    && ui.button("[Studio 1] 3D Print .STL Studio (F8)").clicked()
-                {
-                    res.open_stl_studio = true;
-                    close_now = true;
-                }
-                if matches("studio unit model database manager sqlite f2")
-                    && ui.button("[Studio 2] Unit & Model Database Manager (F2)").clicked()
-                {
-                    res.open_db_manager = true;
-                    close_now = true;
-                }
-                if matches("studio 3d hex map scenario editor f3")
-                    && ui.button("[Studio 3] 3D Hex Map & Scenario Studio (F3)").clicked()
-                {
-                    res.open_map_editor = true;
-                    close_now = true;
-                }
-                if matches("studio replay telemetry theater ehp f4")
-                    && ui.button("[Studio 4] Replay & EHP Telemetry Theater (F4)").clicked()
-                {
-                    res.open_replay_theater = true;
-                    close_now = true;
-                }
-                if matches("studio combat dice simulator roller r")
-                    && ui.button("[Studio 5] Combat Dice Simulator (R)").clicked()
-                {
-                    res.open_dice_roller = true;
-                    close_now = true;
-                }
-
-                ui.separator();
-                for (idx, sid) in ScenarioId::ALL.iter().copied().enumerate() {
-                    let lbl = format!("[Scenario {}] {}", idx + 1, sid.title());
-                    if matches(&lbl) && ui.button(&lbl).clicked() {
-                        res.select_scenario = Some(sid);
-                        close_now = true;
+                if items.is_empty() {
+                    ui.label(
+                        egui::RichText::new("No matching commands.")
+                            .color(egui::Color32::from_rgb(148, 163, 184)),
+                    );
+                } else {
+                    for (idx, (_, lbl, act)) in items.iter().enumerate() {
+                        let is_sel = idx == *selected_idx;
+                        let r = ui.add_sized(
+                            [ui.available_width(), 24.0],
+                            egui::Button::selectable(is_sel, lbl.as_str()),
+                        );
+                        if is_sel {
+                            r.scroll_to_me(Some(egui::Align::Center));
+                        }
+                        if r.clicked() {
+                            apply_wf_palette_action(&mut res, *act);
+                            close_now = true;
+                        }
                     }
-                }
-
-                ui.separator();
-                for (mode, lbl) in [
-                    (0u8, "[Sky 1] Clear Daylight (Auto Storm R30+)"),
-                    (1u8, "[Sky 2] Dusk Tactical"),
-                    (2u8, "[Sky 3] Orbital Fallout Storm"),
-                    (3u8, "[Sky 4] Night Bio-Luminescence"),
-                ] {
-                    if matches(lbl) && ui.button(lbl).clicked() {
-                        res.set_sky_preset = Some(mode);
-                        close_now = true;
-                    }
-                }
-
-                ui.separator();
-                if matches("reset camera tactical overview home c")
-                    && ui.button("[Camera] Reset Tactical Overview (Home / C)").clicked()
-                {
-                    res.reset_camera = true;
-                    close_now = true;
-                }
-                if matches("quicksave save match ron f5")
-                    && ui.button("[Save] Quicksave Match (F5)").clicked()
-                {
-                    res.quicksave = true;
-                    close_now = true;
-                }
-                if matches("quickload load match ron f9")
-                    && ui.button("[Save] Quickload Match (F9)").clicked()
-                {
-                    res.quickload = true;
-                    close_now = true;
-                }
-                if matches("export faction lineage ehp win-rate balance scorecard json")
-                    && ui.button("[Analytics] Export Faction/Lineage Balance Scorecard (.JSON)").clicked()
-                {
-                    res.export_scorecard_json = true;
-                    close_now = true;
-                }
-                if matches("export faction lineage ehp win-rate balance scorecard csv")
-                    && ui.button("[Analytics] Export Faction/Lineage Balance Scorecard (.CSV)").clicked()
-                {
-                    res.export_scorecard_csv = true;
-                    close_now = true;
                 }
             });
         });
@@ -1277,6 +1375,9 @@ impl ApplicationHandler for WildfrontApp {
                             .input(|i| (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(egui::Key::K))
                         {
                             self.command_palette_open = !self.command_palette_open;
+                            if self.command_palette_open {
+                                self.command_palette_idx = 0;
+                            }
                         }
                         if !self.main_menu.is_open {
                             hud_actions = draw_tactical_hud(
@@ -1354,6 +1455,7 @@ impl ApplicationHandler for WildfrontApp {
                             root_ui,
                             &mut self.command_palette_open,
                             &mut self.command_palette_query,
+                            &mut self.command_palette_idx,
                         );
                         if self.end_turn_confirm_open
                             && (self.main_menu.is_open || !self.session.can_local_player_act())
@@ -1396,6 +1498,9 @@ impl ApplicationHandler for WildfrontApp {
                 }
                 if hud_actions.toggle_command_palette {
                     self.command_palette_open = !self.command_palette_open;
+                    if self.command_palette_open {
+                        self.command_palette_idx = 0;
+                    }
                 }
                 if palette_res.open_codex {
                     self.codex.is_open = true;
@@ -1466,6 +1571,33 @@ impl ApplicationHandler for WildfrontApp {
                     match wf_sim::export_balance_scorecard_csv(&out_p, &sc) {
                         Ok(()) => self.session.push_toast(format!("📊 Saved scorecard CSV to {}", out_p.display())),
                         Err(e) => self.session.push_toast(format!("⚠ Scorecard export failed: {e}")),
+                    }
+                }
+                if palette_res.export_deck_audit_json {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_p1_deck_audit.json");
+                    let audit = wf_sim::audit_deck_list(&self.session.roster, &self.session.decks[0]);
+                    match wf_sim::export_deck_audit_json(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📋 Deck Audit ({}/{} pts, {:.2} EHP/pt) saved to {}",
+                            audit.points_used,
+                            audit.point_budget,
+                            audit.mean_ehp_per_point,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Deck audit export failed: {e}")),
+                    }
+                }
+                if palette_res.export_deck_audit_csv {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_p1_deck_audit.csv");
+                    let audit = wf_sim::audit_deck_list(&self.session.roster, &self.session.decks[0]);
+                    match wf_sim::export_deck_audit_csv(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📋 Deck Audit CSV ({} legal={}) saved to {}",
+                            audit.deck_name,
+                            audit.is_legal,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Deck audit export failed: {e}")),
                     }
                 }
                 if hud_actions.open_about || menu_actions.open_about {
@@ -2312,6 +2444,7 @@ fn main() {
         end_turn_confirm_open: false,
         command_palette_open: false,
         command_palette_query: String::new(),
+        command_palette_idx: 0,
     };
     crate::paths::install_ui_fonts(&app.egui_ctx);
     if let CliAction::Screenshot { out_path, view } = cli_action {
@@ -2524,6 +2657,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut open = true;
         let mut query = String::from("scenario");
+        let mut idx = 0usize;
         let raw = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(
                 egui::Pos2::ZERO,
@@ -2539,8 +2673,38 @@ mod tests {
             ..Default::default()
         };
         let _ = ctx.run_ui(raw, |root_ui| {
-            let _ = draw_command_palette_modal(root_ui, &mut open, &mut query);
+            let _ = draw_command_palette_modal(root_ui, &mut open, &mut query, &mut idx);
         });
         assert!(!open, "Escape should close the Ctrl+K command palette");
+
+        // Two ArrowDown frames move past Studio 3 & Scenario 1 to Scenario 2 (BunkerBreakout); Enter selects & closes
+        open = true;
+        idx = 0;
+        let run_palette_key = |k: egui::Key, open: &mut bool, query: &mut String, idx: &mut usize| {
+            let mut out_res = PaletteCommandResult::default();
+            let r = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                events: vec![egui::Event::Key {
+                    key: k,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(r, |root_ui| {
+                out_res = draw_command_palette_modal(root_ui, open, query, idx);
+            });
+            out_res
+        };
+        let _ = run_palette_key(egui::Key::ArrowDown, &mut open, &mut query, &mut idx);
+        let _ = run_palette_key(egui::Key::ArrowDown, &mut open, &mut query, &mut idx);
+        let nav_res = run_palette_key(egui::Key::Enter, &mut open, &mut query, &mut idx);
+        assert!(!open, "Enter should execute command and close palette");
+        assert_eq!(nav_res.select_scenario, Some(ScenarioId::ALL[1]));
     }
 }

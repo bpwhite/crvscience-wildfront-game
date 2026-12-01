@@ -20,11 +20,12 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
 use ron::ser::{to_string_pretty, PrettyConfig};
-use wf_core::{OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
+use wf_core::{DeckList, OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
-    audit_deck_list, build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
-    export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
+    audit_all_archetype_pairings, audit_deck_list, build_balance_scorecard,
+    build_tournament_deck, export_balance_scorecard_csv, export_balance_scorecard_json,
+    export_deck_audit_csv, export_deck_audit_json, export_meta_audit_csv, export_meta_audit_json,
     run_102_round_robin, AiDifficulty, HeadlessMatch,
 };
 
@@ -86,14 +87,25 @@ enum Commands {
         #[arg(long)]
         export_csv: Option<PathBuf>,
     },
-    /// Audit a 250-point two-faction tournament deck for legality, logistics readiness, EHP/pt, and class mix
+    /// Audit a 250-point two-faction tournament deck (generated or from `--deck-ron`) for legality, logistics readiness, EHP/pt, and class mix
     AuditDeck {
+        #[arg(long)]
+        deck_ron: Option<PathBuf>,
         #[arg(long, default_value = "Australia")]
         origin: String,
         #[arg(long, default_value = "Mammal")]
         primary: String,
         #[arg(long, default_value = "Bird")]
         secondary: String,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Sweep all 270 Continental x Pure/Hybrid Bio-Type 250-pt pairings and rank EHP-per-point meta efficiency
+    AuditMeta {
+        #[arg(long, default_value_t = 15)]
+        top: usize,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -258,16 +270,22 @@ fn main() -> Result<()> {
             }
         }
         Commands::AuditDeck {
+            deck_ron,
             origin,
             primary,
             secondary,
             export_json,
             export_csv,
         } => {
-            let orig = OriginAllegiance::from_label(&origin)?;
-            let prim = OrganismFaction::from_label(&primary)?;
-            let sec = OrganismFaction::from_label(&secondary)?;
-            let deck = build_tournament_deck(&roster, orig, prim, sec);
+            let deck = if let Some(ref p) = deck_ron {
+                let raw = fs::read_to_string(p)?;
+                ron::from_str::<DeckList>(&raw)?
+            } else {
+                let orig = OriginAllegiance::from_label(&origin)?;
+                let prim = OrganismFaction::from_label(&primary)?;
+                let sec = OrganismFaction::from_label(&secondary)?;
+                build_tournament_deck(&roster, orig, prim, sec)
+            };
             let audit = audit_deck_list(&roster, &deck);
             println!(
                 "=== WILDFRONT v3.4.1 DECK AUDIT ({} / {}+{}) ===",
@@ -285,6 +303,9 @@ fn main() -> Result<()> {
                 audit.mean_ehp_per_point,
                 audit.bio_unit_ratio_pct
             );
+            for v in &audit.violations {
+                println!("  [VIOLATION] {v}");
+            }
             for r in &audit.combat_class_mix {
                 println!(
                     "  [{:<18}] copies={:>2} pts={:>3} avg_EHP={:>5.1}",
@@ -298,6 +319,43 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_deck_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported deck audit CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditMeta {
+            top,
+            export_json,
+            export_csv,
+        } => {
+            let meta = audit_all_archetype_pairings(&roster);
+            println!(
+                "=== WILDFRONT v3.4.1 270-PAIRING META AUDIT ({}/{} legal | Mean {:.4} EHP/pt) ===",
+                meta.legal_pairings, meta.total_pairings, meta.mean_ehp_per_point_overall
+            );
+            println!(
+                "Top Efficiency: {} | Top Total EHP: {}",
+                meta.top_efficiency_label, meta.top_total_ehp_label
+            );
+            for r in meta.archetypes.iter().take(top.max(1)) {
+                println!(
+                    "  #{:<3} {:<13} {:<10}+{:<10} pts={:>3} act={} EHP={:>5.1} ({:.4}/pt) bio={:.1}%",
+                    r.rank,
+                    r.origin,
+                    r.primary_biotype,
+                    r.secondary_biotype,
+                    r.points_used,
+                    r.max_actions_per_turn,
+                    r.total_ehp,
+                    r.mean_ehp_per_point,
+                    r.bio_unit_ratio_pct
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_meta_audit_json(jp, &meta).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported meta audit JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_meta_audit_csv(cp, &meta).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported meta audit CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {

@@ -873,6 +873,204 @@ pub fn export_deck_audit_csv(
     write_export_file(path, deck_audit_to_csv(audit), "deck audit CSV")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetaArchetypeRow {
+    pub rank: usize,
+    pub origin: String,
+    pub primary_biotype: String,
+    pub secondary_biotype: String,
+    pub is_pure_biotype: bool,
+    pub is_legal: bool,
+    pub total_cards: u16,
+    pub points_used: u16,
+    pub max_actions_per_turn: u8,
+    pub total_ehp: f32,
+    pub mean_ehp_per_point: f32,
+    pub bio_unit_ratio_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MetaArchetypeAudit {
+    pub schema_version: String,
+    pub engine_version: String,
+    pub total_pairings: usize,
+    pub legal_pairings: usize,
+    pub pure_pairings: usize,
+    pub hybrid_pairings: usize,
+    pub mean_ehp_per_point_overall: f32,
+    pub top_efficiency_label: String,
+    pub top_total_ehp_label: String,
+    pub archetypes: Vec<MetaArchetypeRow>,
+}
+
+/// Evaluates all `6` Continental × `45` Pure/Hybrid Bio-Type tournament pairings (`270` rosters)
+/// for legality, 250-point utilization, action-cap logistics, and EHP-per-point efficiency.
+pub fn audit_all_archetype_pairings(roster: &RosterManifest) -> MetaArchetypeAudit {
+    let continents = [
+        OriginAllegiance::Australia,
+        OriginAllegiance::Africa,
+        OriginAllegiance::Asia,
+        OriginAllegiance::Europe,
+        OriginAllegiance::NorthAmerica,
+        OriginAllegiance::SouthAmerica,
+    ];
+    let biotypes = BioTypeCardDef::ALL;
+    let mut rows: Vec<MetaArchetypeRow> = Vec::with_capacity(continents.len() * 45);
+    let mut pure_count = 0usize;
+    let mut hybrid_count = 0usize;
+
+    for &orig in &continents {
+        for (i, &prim) in biotypes.iter().enumerate() {
+            for &sec in &biotypes[i..] {
+                let deck = build_tournament_deck(roster, orig, prim, sec);
+                let audit = audit_deck_list(roster, &deck);
+                if audit.is_pure_biotype {
+                    pure_count += 1;
+                } else {
+                    hybrid_count += 1;
+                }
+                rows.push(MetaArchetypeRow {
+                    rank: 0,
+                    origin: audit.origin,
+                    primary_biotype: audit.primary_biotype,
+                    secondary_biotype: audit.secondary_biotype,
+                    is_pure_biotype: audit.is_pure_biotype,
+                    is_legal: audit.is_legal,
+                    total_cards: audit.total_cards,
+                    points_used: audit.points_used,
+                    max_actions_per_turn: audit.max_actions_per_turn,
+                    total_ehp: audit.total_ehp,
+                    mean_ehp_per_point: audit.mean_ehp_per_point,
+                    bio_unit_ratio_pct: audit.bio_unit_ratio_pct,
+                });
+            }
+        }
+    }
+
+    rows.sort_by(|a, b| {
+        b.mean_ehp_per_point
+            .total_cmp(&a.mean_ehp_per_point)
+            .then_with(|| b.total_ehp.total_cmp(&a.total_ehp))
+            .then_with(|| a.origin.cmp(&b.origin))
+            .then_with(|| a.primary_biotype.cmp(&b.primary_biotype))
+            .then_with(|| a.secondary_biotype.cmp(&b.secondary_biotype))
+    });
+    for (idx, row) in rows.iter_mut().enumerate() {
+        row.rank = idx + 1;
+    }
+
+    let legal_pairings = rows.iter().filter(|r| r.is_legal).count();
+    let mean_ehp_per_point_overall = if rows.is_empty() {
+        0.0
+    } else {
+        rows.iter().map(|r| r.mean_ehp_per_point).sum::<f32>() / (rows.len() as f32)
+    };
+    let top_efficiency_label = rows
+        .first()
+        .map(|r| format!("{} / {}+{}", r.origin, r.primary_biotype, r.secondary_biotype))
+        .unwrap_or_default();
+    let top_total_ehp_label = rows
+        .iter()
+        .max_by(|a, b| a.total_ehp.total_cmp(&b.total_ehp))
+        .map(|r| format!("{} / {}+{}", r.origin, r.primary_biotype, r.secondary_biotype))
+        .unwrap_or_default();
+
+    MetaArchetypeAudit {
+        schema_version: "1.0".to_string(),
+        engine_version: "3.4.1".to_string(),
+        total_pairings: rows.len(),
+        legal_pairings,
+        pure_pairings: pure_count,
+        hybrid_pairings: hybrid_count,
+        mean_ehp_per_point_overall,
+        top_efficiency_label,
+        top_total_ehp_label,
+        archetypes: rows,
+    }
+}
+
+pub fn meta_audit_to_json(meta: &MetaArchetypeAudit) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"schema_version\": \"{}\",\n  \"engine_version\": \"{}\",\n",
+        json_escape_str(&meta.schema_version),
+        json_escape_str(&meta.engine_version)
+    ));
+    out.push_str(&format!(
+        "  \"total_pairings\": {},\n  \"legal_pairings\": {},\n  \"pure_pairings\": {},\n  \"hybrid_pairings\": {},\n  \"mean_ehp_per_point_overall\": {:.4},\n",
+        meta.total_pairings,
+        meta.legal_pairings,
+        meta.pure_pairings,
+        meta.hybrid_pairings,
+        meta.mean_ehp_per_point_overall
+    ));
+    out.push_str(&format!(
+        "  \"top_efficiency_label\": \"{}\",\n  \"top_total_ehp_label\": \"{}\",\n",
+        json_escape_str(&meta.top_efficiency_label),
+        json_escape_str(&meta.top_total_ehp_label)
+    ));
+    out.push_str("  \"archetypes\": [\n");
+    for (i, r) in meta.archetypes.iter().enumerate() {
+        let comma = if i + 1 < meta.archetypes.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"rank\": {}, \"origin\": \"{}\", \"primary_biotype\": \"{}\", \"secondary_biotype\": \"{}\", \"is_pure_biotype\": {}, \"is_legal\": {}, \"total_cards\": {}, \"points_used\": {}, \"max_actions_per_turn\": {}, \"total_ehp\": {:.2}, \"mean_ehp_per_point\": {:.4}, \"bio_unit_ratio_pct\": {:.2}}}{}\n",
+            r.rank,
+            json_escape_str(&r.origin),
+            json_escape_str(&r.primary_biotype),
+            json_escape_str(&r.secondary_biotype),
+            r.is_pure_biotype,
+            r.is_legal,
+            r.total_cards,
+            r.points_used,
+            r.max_actions_per_turn,
+            r.total_ehp,
+            r.mean_ehp_per_point,
+            r.bio_unit_ratio_pct,
+            comma
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+pub fn meta_audit_to_csv(meta: &MetaArchetypeAudit) -> String {
+    let mut lines = Vec::with_capacity(1 + meta.archetypes.len());
+    lines.push("rank,origin,primary_biotype,secondary_biotype,is_pure_biotype,is_legal,total_cards,points_used,max_actions_per_turn,total_ehp,mean_ehp_per_point,bio_unit_ratio_pct".to_string());
+    for r in &meta.archetypes {
+        lines.push(format!(
+            "{},{},{},{},{},{},{},{},{},{:.2},{:.4},{:.2}",
+            r.rank,
+            csv_escape_cell(&r.origin),
+            csv_escape_cell(&r.primary_biotype),
+            csv_escape_cell(&r.secondary_biotype),
+            r.is_pure_biotype,
+            r.is_legal,
+            r.total_cards,
+            r.points_used,
+            r.max_actions_per_turn,
+            r.total_ehp,
+            r.mean_ehp_per_point,
+            r.bio_unit_ratio_pct
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_meta_audit_json(
+    path: impl AsRef<std::path::Path>,
+    meta: &MetaArchetypeAudit,
+) -> Result<(), String> {
+    write_export_file(path, meta_audit_to_json(meta), "meta audit JSON")
+}
+
+pub fn export_meta_audit_csv(
+    path: impl AsRef<std::path::Path>,
+    meta: &MetaArchetypeAudit,
+) -> Result<(), String> {
+    write_export_file(path, meta_audit_to_csv(meta), "meta audit CSV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,5 +1168,31 @@ mod tests {
         let csv = deck_audit_to_csv(&audit);
         assert!(csv.lines().count() >= 3);
         assert!(csv.contains("Australia,Mammal,Bird,true"));
+    }
+
+    #[test]
+    fn audit_all_archetype_pairings_sweeps_270_legal_rosters() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/compiled/master_roster.ron"),
+        )
+        .expect("read master_roster.ron");
+        let roster: RosterManifest = ron::from_str(&raw).expect("parse master_roster.ron");
+
+        let meta = audit_all_archetype_pairings(&roster);
+        assert_eq!(meta.total_pairings, 270);
+        assert_eq!(meta.pure_pairings, 54);
+        assert_eq!(meta.hybrid_pairings, 216);
+        assert_eq!(meta.legal_pairings, 270);
+        assert!(meta.mean_ehp_per_point_overall > 0.0 && meta.mean_ehp_per_point_overall.is_finite());
+        assert_eq!(meta.archetypes[0].rank, 1);
+        assert!(meta.archetypes[0].mean_ehp_per_point >= meta.archetypes[269].mean_ehp_per_point);
+
+        let json = meta_audit_to_json(&meta);
+        assert!(json.contains("\"total_pairings\": 270"));
+        assert!(json.contains("\"archetypes\": ["));
+
+        let csv = meta_audit_to_csv(&meta);
+        assert_eq!(csv.lines().count(), 271);
     }
 }
