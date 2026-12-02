@@ -25,8 +25,9 @@ use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
     audit_all_archetype_pairings, audit_deck_list, build_balance_scorecard,
     build_tournament_deck, export_balance_scorecard_csv, export_balance_scorecard_json,
-    export_deck_audit_csv, export_deck_audit_json, export_meta_audit_csv, export_meta_audit_json,
-    run_102_round_robin, AiDifficulty, HeadlessMatch,
+    export_deck_audit_csv, export_deck_audit_json, export_head_to_head_csv,
+    export_head_to_head_json, export_meta_audit_csv, export_meta_audit_json,
+    run_102_round_robin, run_head_to_head_series, AiDifficulty, HeadlessMatch,
 };
 
 #[derive(Parser)]
@@ -106,6 +107,37 @@ enum Commands {
     AuditMeta {
         #[arg(long, default_value_t = 15)]
         top: usize,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Run a deterministic multi-seed head-to-head series with optional P1/P2 seat swaps and Wilson 95% CI
+    Series {
+        #[arg(long, default_value = "Australia")]
+        p1_origin: String,
+        #[arg(long, default_value = "Mammal")]
+        p1_primary: String,
+        #[arg(long, default_value = "Mammal")]
+        p1_secondary: String,
+        #[arg(long, default_value = "Africa")]
+        p2_origin: String,
+        #[arg(long, default_value = "Reptile")]
+        p2_primary: String,
+        #[arg(long, default_value = "Reptile")]
+        p2_secondary: String,
+        #[arg(long, default_value_t = 1)]
+        scenario: u8,
+        #[arg(long, default_value_t = 10)]
+        games: usize,
+        #[arg(long, default_value_t = 0x2072_0814)]
+        base_seed: u64,
+        #[arg(long, default_value_t = true)]
+        swap_seats: bool,
+        #[arg(long, default_value = "veteran")]
+        ai: String,
+        #[arg(long, default_value_t = 45)]
+        max_rounds: u32,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -356,6 +388,62 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_meta_audit_csv(cp, &meta).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported meta audit CSV to {}", cp.display());
+            }
+        }
+        Commands::Series {
+            p1_origin,
+            p1_primary,
+            p1_secondary,
+            p2_origin,
+            p2_primary,
+            p2_secondary,
+            scenario,
+            games,
+            base_seed,
+            swap_seats,
+            ai,
+            max_rounds,
+            export_json,
+            export_csv,
+        } => {
+            let o1 = OriginAllegiance::from_label(&p1_origin)?;
+            let b1a = OrganismFaction::from_label(&p1_primary)?;
+            let b1b = OrganismFaction::from_label(&p1_secondary)?;
+            let o2 = OriginAllegiance::from_label(&p2_origin)?;
+            let b2a = OrganismFaction::from_label(&p2_primary)?;
+            let b2b = OrganismFaction::from_label(&p2_secondary)?;
+            let diff = parse_ai(&ai);
+            let scen = ScenarioId::from_index(scenario);
+
+            let d1 = build_tournament_deck(&roster, o1, b1a, b1b);
+            let d2 = build_tournament_deck(&roster, o2, b2a, b2b);
+            let rep = run_head_to_head_series(
+                &roster, &d1, &d2, scen, base_seed, games, swap_seats, diff, max_rounds,
+            );
+            println!(
+                "=== WILDFRONT v3.4.1 HEAD-TO-HEAD SERIES ({} vs {} | {}) ===",
+                rep.deck_a_label, rep.deck_b_label, rep.scenario_title
+            );
+            println!(
+                "Games: {} (swap_seats={}) | Deck A: {}W / Deck B: {}W / Draws: {} | Deck A WR: {:.1}% (Wilson 95% CI [{:.1}%, {:.1}%]) | Turns: mean {:.1}, median {:.1}",
+                rep.total_games,
+                rep.swap_seats,
+                rep.deck_a_wins,
+                rep.deck_b_wins,
+                rep.draws,
+                rep.deck_a_win_rate_pct,
+                rep.deck_a_wilson_ci95_lo_pct,
+                rep.deck_a_wilson_ci95_hi_pct,
+                rep.mean_turns,
+                rep.median_turns
+            );
+            if let Some(ref jp) = export_json {
+                export_head_to_head_json(jp, &rep).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported head-to-head series JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_head_to_head_csv(cp, &rep).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported head-to-head series CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {

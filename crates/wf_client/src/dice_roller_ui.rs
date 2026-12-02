@@ -25,7 +25,9 @@
 //! - Full round tracker, phase flow control, and rolling history log.
 
 use egui::{Align2, Color32, Frame, Margin, Order, RichText, ScrollArea, Stroke, Ui, Window};
-use wf_core::combat::CombatOutcome;
+use wf_core::combat::{
+    compute_exact_combat_distribution, CombatContext, CombatEvalParams, CombatOutcome,
+};
 use wf_core::mapgen::SplitMix64;
 use crate::audio::{SfxCue, SpatialAudioEngine};
 use crate::game_session::ClientMatchState;
@@ -392,6 +394,71 @@ impl DiceRollerStudio {
                                     self.trigger_roll(audio);
                                 }
                             });
+
+                            // Exact 36-outcome analytical EV & Kill-Probability distribution panel
+                            let exact_dist = compute_exact_combat_distribution(CombatEvalParams {
+                                attacker_str_hp: self.manual_att_str,
+                                defender_str_hp: self.manual_def_str,
+                                defender_armor: self.manual_def_arm,
+                                defender_effective_evade: self.manual_def_evd,
+                                defender_target_locked: self.manual_target_lock,
+                                defender_fortified_stacks: 0,
+                                defender_burrowed: false,
+                                ctx: CombatContext {
+                                    hex_distance: self.manual_dist,
+                                    is_melee: self.manual_is_melee,
+                                    attacker_can_fly: false,
+                                    attacker_stealth_ambush: false,
+                                    attacker_adjacent_commander: false,
+                                    attacker_pack_tactics_bonus: false,
+                                    defender_in_rough_cover: self.manual_in_cover,
+                                },
+                            });
+                            ui.add_space(10.0);
+                            Frame::NONE
+                                .fill(Color32::from_rgb(12, 22, 30))
+                                .stroke(Stroke::new(1.0, Color32::from_rgb(44, 88, 108)))
+                                .corner_radius(6)
+                                .inner_margin(Margin::same(8))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("📊 EXACT 36-OUTCOME ANALYTICAL EV")
+                                            .small()
+                                            .strong()
+                                            .color(Color32::from_rgb(112, 224, 246)),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Hit ({}+): {:.1}%  •  E[ARM]: {:.2}  •  E[STR]: {:.2} ± {:.2}  •  Kill: {:.1}%",
+                                            exact_dist.hit_threshold,
+                                            exact_dist.hit_probability * 100.0,
+                                            exact_dist.expected_armor_absorbed,
+                                            exact_dist.expected_str_damage,
+                                            exact_dist.std_dev_str_damage,
+                                            exact_dist.kill_probability * 100.0,
+                                        ))
+                                        .small()
+                                        .monospace()
+                                        .color(Color32::from_rgb(218, 236, 244)),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        for (dmg, prob) in &exact_dist.str_damage_pmf {
+                                            let badge_col = if *dmg >= self.manual_def_str && self.manual_def_str > 0 {
+                                                Color32::from_rgb(248, 108, 96)
+                                            } else if *dmg == 0 {
+                                                Color32::from_rgb(138, 160, 174)
+                                            } else {
+                                                Color32::from_rgb(96, 224, 164)
+                                            };
+                                            ui.label(
+                                                RichText::new(format!("{} dmg: {:.0}%", dmg, prob * 100.0))
+                                                    .small()
+                                                    .monospace()
+                                                    .color(badge_col),
+                                            );
+                                        }
+                                    });
+                                });
 
                             // Formula breakdown card
                             if let (Some(out), Some((cap, delta, raw))) =

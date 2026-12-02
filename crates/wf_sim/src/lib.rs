@@ -33,8 +33,10 @@ pub use tournament::{
     audit_all_archetype_pairings, audit_deck_list, build_balance_scorecard,
     build_tournament_deck, deck_audit_to_csv, deck_audit_to_json, export_balance_scorecard_csv,
     export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
-    export_meta_audit_csv, export_meta_audit_json, meta_audit_to_csv, meta_audit_to_json,
-    run_102_round_robin, scorecard_to_csv, scorecard_to_json, ArchetypeStanding,
-    BalanceScorecard, CombatClassMixRow, ContinentBalanceRow, DeckAuditSummary,
+    export_head_to_head_csv, export_head_to_head_json, export_meta_audit_csv,
+    export_meta_audit_json, head_to_head_to_csv, head_to_head_to_json, meta_audit_to_csv,
+    meta_audit_to_json, run_102_round_robin, run_head_to_head_series, scorecard_to_csv,
+    scorecard_to_json, ArchetypeStanding, BalanceScorecard, CombatClassMixRow,
+    ContinentBalanceRow, DeckAuditSummary, HeadToHeadGameRow, HeadToHeadSeriesReport,
     LineageBalanceRow, MatchSummaryRow, MetaArchetypeAudit, MetaArchetypeRow, TournamentReport,
 };

@@ -1071,6 +1071,273 @@ pub fn export_meta_audit_csv(
     write_export_file(path, meta_audit_to_csv(meta), "meta audit CSV")
 }
 
+/// Per-game telemetry row for a deterministic multi-seed head-to-head series.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadToHeadGameRow {
+    pub game_index: usize,
+    pub seed: u64,
+    pub seats_swapped: bool,
+    pub deck_a_team: u8,
+    pub deck_b_team: u8,
+    pub winner_label: String,
+    pub turns_played: u32,
+    pub win_reason: String,
+    pub final_state_hash: String,
+}
+
+/// Statistical summary of a deterministic multi-seed head-to-head matchup series
+/// with optional P1/P2 seat swapping and Wilson 95% confidence interval for Deck A win rate.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HeadToHeadSeriesReport {
+    pub engine_version: String,
+    pub ai_difficulty: String,
+    pub scenario_title: String,
+    pub deck_a_label: String,
+    pub deck_b_label: String,
+    pub swap_seats: bool,
+    pub total_games: usize,
+    pub deck_a_wins: usize,
+    pub deck_b_wins: usize,
+    pub draws: usize,
+    pub deck_a_win_rate_pct: f64,
+    pub deck_a_wilson_ci95_lo_pct: f64,
+    pub deck_a_wilson_ci95_hi_pct: f64,
+    pub mean_turns: f64,
+    pub median_turns: f64,
+    pub games: Vec<HeadToHeadGameRow>,
+}
+
+fn wilson_ci95_pct(successes: usize, trials: usize) -> (f64, f64) {
+    if trials == 0 {
+        return (0.0, 0.0);
+    }
+    let z = 1.959_963_984_540_054_f64;
+    let z2 = z * z;
+    let n = trials as f64;
+    let p = (successes as f64) / n;
+    let denom = 1.0 + z2 / n;
+    let center = (p + z2 / (2.0 * n)) / denom;
+    let half = (z / denom) * ((p * (1.0 - p) + z2 / (4.0 * n)) / n).sqrt();
+    (
+        ((center - half).clamp(0.0, 1.0)) * 100.0,
+        ((center + half).clamp(0.0, 1.0)) * 100.0,
+    )
+}
+
+/// Runs `num_games` deterministic matches between `deck_a` and `deck_b` (alternating P1/P2 seats
+/// when `swap_seats` is true so first-player advantage cancels out).
+#[allow(clippy::too_many_arguments)]
+pub fn run_head_to_head_series(
+    roster: &RosterManifest,
+    deck_a: &DeckList,
+    deck_b: &DeckList,
+    scenario: ScenarioId,
+    base_seed: u64,
+    num_games: usize,
+    swap_seats: bool,
+    difficulty: AiDifficulty,
+    max_rounds: u32,
+) -> HeadToHeadSeriesReport {
+    let total_games = num_games.max(1);
+    let mut rng = SplitMix64::new(base_seed);
+    let mut games = Vec::with_capacity(total_games);
+    let mut deck_a_wins = 0usize;
+    let mut deck_b_wins = 0usize;
+    let mut draws = 0usize;
+    let mut turns_vec: Vec<u32> = Vec::with_capacity(total_games);
+
+    for idx in 0..total_games {
+        let seed = rng.next_u64();
+        let swapped = swap_seats && (idx % 2 == 1);
+        let (p1_deck, p2_deck, a_team, b_team) = if swapped {
+            (deck_b.clone(), deck_a.clone(), 2u8, 1u8)
+        } else {
+            (deck_a.clone(), deck_b.clone(), 1u8, 2u8)
+        };
+
+        let m = play_headless_match_to_end(
+            roster,
+            p1_deck,
+            p2_deck,
+            scenario,
+            seed,
+            difficulty,
+            max_rounds,
+            false,
+        );
+        let winner_label = match m.winner_team {
+            Some(t) if t == a_team => {
+                deck_a_wins += 1;
+                String::from("DeckA")
+            }
+            Some(t) if t == b_team => {
+                deck_b_wins += 1;
+                String::from("DeckB")
+            }
+            _ => {
+                draws += 1;
+                String::from("Draw")
+            }
+        };
+        turns_vec.push(m.turn_number);
+        games.push(HeadToHeadGameRow {
+            game_index: idx + 1,
+            seed,
+            seats_swapped: swapped,
+            deck_a_team: a_team,
+            deck_b_team: b_team,
+            winner_label,
+            turns_played: m.turn_number,
+            win_reason: m.win_reason.clone(),
+            final_state_hash: format!("0x{:016X}", m.compute_state_hash()),
+        });
+    }
+
+    let mean_turns = if turns_vec.is_empty() {
+        0.0
+    } else {
+        turns_vec.iter().map(|&t| f64::from(t)).sum::<f64>() / (turns_vec.len() as f64)
+    };
+    turns_vec.sort_unstable();
+    let median_turns = if turns_vec.is_empty() {
+        0.0
+    } else if turns_vec.len() % 2 == 1 {
+        f64::from(turns_vec[turns_vec.len() / 2])
+    } else {
+        let mid = turns_vec.len() / 2;
+        0.5 * (f64::from(turns_vec[mid - 1]) + f64::from(turns_vec[mid]))
+    };
+
+    let decisive = deck_a_wins + deck_b_wins;
+    let deck_a_win_rate_pct = if decisive > 0 {
+        (deck_a_wins as f64) * 100.0 / (decisive as f64)
+    } else {
+        0.0
+    };
+    let (ci_lo, ci_hi) = wilson_ci95_pct(deck_a_wins, decisive);
+
+    HeadToHeadSeriesReport {
+        engine_version: String::from(env!("CARGO_PKG_VERSION")),
+        ai_difficulty: String::from(difficulty.label()),
+        scenario_title: String::from(scenario.title()),
+        deck_a_label: deck_a.deck_name.clone(),
+        deck_b_label: deck_b.deck_name.clone(),
+        swap_seats,
+        total_games,
+        deck_a_wins,
+        deck_b_wins,
+        draws,
+        deck_a_win_rate_pct,
+        deck_a_wilson_ci95_lo_pct: ci_lo,
+        deck_a_wilson_ci95_hi_pct: ci_hi,
+        mean_turns,
+        median_turns,
+        games,
+    }
+}
+
+pub fn head_to_head_to_json(report: &HeadToHeadSeriesReport) -> String {
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"engine_version\": \"{}\",\n",
+        json_escape_str(&report.engine_version)
+    ));
+    out.push_str(&format!(
+        "  \"ai_difficulty\": \"{}\",\n",
+        json_escape_str(&report.ai_difficulty)
+    ));
+    out.push_str(&format!(
+        "  \"scenario_title\": \"{}\",\n",
+        json_escape_str(&report.scenario_title)
+    ));
+    out.push_str(&format!(
+        "  \"deck_a_label\": \"{}\",\n",
+        json_escape_str(&report.deck_a_label)
+    ));
+    out.push_str(&format!(
+        "  \"deck_b_label\": \"{}\",\n",
+        json_escape_str(&report.deck_b_label)
+    ));
+    out.push_str(&format!("  \"swap_seats\": {},\n", report.swap_seats));
+    out.push_str(&format!("  \"total_games\": {},\n", report.total_games));
+    out.push_str(&format!("  \"deck_a_wins\": {},\n", report.deck_a_wins));
+    out.push_str(&format!("  \"deck_b_wins\": {},\n", report.deck_b_wins));
+    out.push_str(&format!("  \"draws\": {},\n", report.draws));
+    out.push_str(&format!(
+        "  \"deck_a_win_rate_pct\": {:.2},\n",
+        report.deck_a_win_rate_pct
+    ));
+    out.push_str(&format!(
+        "  \"deck_a_wilson_ci95_lo_pct\": {:.2},\n",
+        report.deck_a_wilson_ci95_lo_pct
+    ));
+    out.push_str(&format!(
+        "  \"deck_a_wilson_ci95_hi_pct\": {:.2},\n",
+        report.deck_a_wilson_ci95_hi_pct
+    ));
+    out.push_str(&format!("  \"mean_turns\": {:.2},\n", report.mean_turns));
+    out.push_str(&format!(
+        "  \"median_turns\": {:.2},\n",
+        report.median_turns
+    ));
+    out.push_str("  \"games\": [\n");
+    for (idx, g) in report.games.iter().enumerate() {
+        let comma = if idx + 1 < report.games.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"game_index\": {}, \"seed\": {}, \"seats_swapped\": {}, \"deck_a_team\": {}, \"deck_b_team\": {}, \"winner\": \"{}\", \"turns_played\": {}, \"win_reason\": \"{}\", \"final_state_hash\": \"{}\"}}{}\n",
+            g.game_index,
+            g.seed,
+            g.seats_swapped,
+            g.deck_a_team,
+            g.deck_b_team,
+            json_escape_str(&g.winner_label),
+            g.turns_played,
+            json_escape_str(&g.win_reason),
+            json_escape_str(&g.final_state_hash),
+            comma
+        ));
+    }
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+pub fn head_to_head_to_csv(report: &HeadToHeadSeriesReport) -> String {
+    let mut lines = Vec::with_capacity(report.games.len() + 1);
+    lines.push(String::from(
+        "game_index,seed,seats_swapped,deck_a_team,deck_b_team,winner,turns_played,final_state_hash",
+    ));
+    for g in &report.games {
+        lines.push(format!(
+            "{},{},{},{},{},{},{},{}",
+            g.game_index,
+            g.seed,
+            g.seats_swapped,
+            g.deck_a_team,
+            g.deck_b_team,
+            g.winner_label,
+            g.turns_played,
+            g.final_state_hash
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_head_to_head_json(
+    path: impl AsRef<std::path::Path>,
+    report: &HeadToHeadSeriesReport,
+) -> Result<(), String> {
+    write_export_file(path, head_to_head_to_json(report), "head-to-head JSON")
+}
+
+pub fn export_head_to_head_csv(
+    path: impl AsRef<std::path::Path>,
+    report: &HeadToHeadSeriesReport,
+) -> Result<(), String> {
+    write_export_file(path, head_to_head_to_csv(report), "head-to-head CSV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1194,5 +1461,66 @@ mod tests {
 
         let csv = meta_audit_to_csv(&meta);
         assert_eq!(csv.lines().count(), 271);
+    }
+
+    #[test]
+    fn head_to_head_series_is_deterministic_with_seat_swaps_and_wilson_ci() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/compiled/master_roster.ron"),
+        )
+        .expect("read master_roster.ron");
+        let roster: RosterManifest = ron::from_str(&raw).expect("parse master_roster.ron");
+
+        let d1 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Australia,
+            OrganismFaction::Mammal,
+            OrganismFaction::Mammal,
+        );
+        let d2 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Africa,
+            OrganismFaction::Reptile,
+            OrganismFaction::Reptile,
+        );
+
+        let r1 = run_head_to_head_series(
+            &roster,
+            &d1,
+            &d2,
+            ScenarioId::from_index(1),
+            0x2072_CAFE,
+            4,
+            true,
+            AiDifficulty::Recruit,
+            25,
+        );
+        let r2 = run_head_to_head_series(
+            &roster,
+            &d1,
+            &d2,
+            ScenarioId::from_index(1),
+            0x2072_CAFE,
+            4,
+            true,
+            AiDifficulty::Recruit,
+            25,
+        );
+
+        assert_eq!(r1.total_games, 4);
+        assert_eq!(r1.deck_a_wins + r1.deck_b_wins + r1.draws, 4);
+        assert_eq!(r1.games[0].seats_swapped, false);
+        assert_eq!(r1.games[1].seats_swapped, true);
+        assert_eq!(r1.games[0].final_state_hash, r2.games[0].final_state_hash);
+        assert!(r1.deck_a_wilson_ci95_lo_pct >= 0.0 && r1.deck_a_wilson_ci95_hi_pct <= 100.0);
+        assert!(r1.deck_a_wilson_ci95_lo_pct <= r1.deck_a_wilson_ci95_hi_pct);
+
+        let json = head_to_head_to_json(&r1);
+        assert!(json.contains("\"deck_a_wilson_ci95_lo_pct\":"));
+        assert!(json.contains("\"games\": ["));
+
+        let csv = head_to_head_to_csv(&r1);
+        assert_eq!(csv.lines().count(), 5);
     }
 }
