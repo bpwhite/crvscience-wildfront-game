@@ -423,3 +423,248 @@ pub fn ensure_base_connectivity(map: &mut BattleHexMap, p1: Hex, p2: Hex, allow_
     }
     map.recompute_cliff_masks();
 }
+
+/// Deterministic graph-theoretic & terrain-fairness audit of a hexagonal battlefield.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BattlefieldTopologyAudit {
+    pub total_tiles: usize,
+    pub radius: u8,
+    pub p1_anchor: (i32, i32),
+    pub p2_anchor: (i32, i32),
+    pub axial_hq_distance: u32,
+    pub terrestrial_shortest_path: Option<u32>,
+    pub semi_aquatic_shortest_path: Option<u32>,
+    pub aerial_shortest_path: Option<u32>,
+    pub terrestrial_reachable_tiles: usize,
+    pub terrestrial_corridor_chokepoints: usize,
+    pub rotational_180_symmetry_pct: f64,
+    pub axial_mirror_symmetry_pct: f64,
+    pub cover_tile_pct: f64,
+    pub water_tile_pct: f64,
+    pub hazard_tile_pct: f64,
+    pub impassable_ground_pct: f64,
+    pub cliff_edge_count: usize,
+    pub objective_tile_count: usize,
+    pub tournament_ready: bool,
+}
+
+/// Computes the shortest BFS step distance between `start` and `goal` for a unit with
+/// given locomotion traits (`can_fly`, `amphibious_tier`: `0`=Terrestrial, `1`=Semi-Aquatic, `2`=Pure Aquatic).
+pub fn shortest_traversal_distance(
+    map: &BattleHexMap,
+    start: Hex,
+    goal: Hex,
+    can_fly: bool,
+    amphibious_tier: u8,
+) -> Option<u32> {
+    if !map.tiles.contains_key(&start) || !map.tiles.contains_key(&goal) {
+        return None;
+    }
+    if start == goal {
+        return Some(0);
+    }
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(start);
+    queue.push_back((start, 0u32));
+
+    while let Some((curr, dist)) = queue.pop_front() {
+        for nb in curr.all_neighbors() {
+            if !visited.contains(&nb)
+                && map.can_traverse(curr, nb, can_fly, false, amphibious_tier)
+            {
+                if nb == goal {
+                    return Some(dist + 1);
+                }
+                visited.insert(nb);
+                queue.push_back((nb, dist + 1));
+            }
+        }
+    }
+    None
+}
+
+/// Runs a complete deterministic topology, locomotion-mobility, chokepoint, and symmetry-fairness
+/// audit on `map` between base anchors `p1_anchor` and `p2_anchor`.
+pub fn audit_battlefield_topology(
+    map: &BattleHexMap,
+    p1_anchor: Hex,
+    p2_anchor: Hex,
+) -> BattlefieldTopologyAudit {
+    let total_tiles = map.tiles.len();
+    let denom = total_tiles.max(1) as f64;
+
+    // BFS from p1_anchor for terrestrial units to compute shortest path, parent pointers, and reachability.
+    let mut visited = HashSet::new();
+    let mut parent: HashMap<Hex, Hex> = HashMap::new();
+    let mut queue = VecDeque::new();
+    let mut terrestrial_shortest_path: Option<u32> = None;
+
+    if map.tiles.contains_key(&p1_anchor) {
+        visited.insert(p1_anchor);
+        queue.push_back((p1_anchor, 0u32));
+        if p1_anchor == p2_anchor {
+            terrestrial_shortest_path = Some(0);
+        }
+        while let Some((curr, dist)) = queue.pop_front() {
+            for nb in curr.all_neighbors() {
+                if !visited.contains(&nb) && map.can_traverse(curr, nb, false, false, 0) {
+                    visited.insert(nb);
+                    parent.insert(nb, curr);
+                    if nb == p2_anchor && terrestrial_shortest_path.is_none() {
+                        terrestrial_shortest_path = Some(dist + 1);
+                    }
+                    queue.push_back((nb, dist + 1));
+                }
+            }
+        }
+    }
+
+    let terrestrial_reachable_tiles = visited.len();
+
+    // Count narrow corridor chokepoints (interior path tiles with <= 2 terrestrial passable neighbors).
+    let mut terrestrial_corridor_chokepoints = 0usize;
+    if terrestrial_shortest_path.is_some() {
+        let mut cursor = p2_anchor;
+        while let Some(&prev) = parent.get(&cursor) {
+            if prev == p1_anchor {
+                break;
+            }
+            let passable_deg = prev
+                .all_neighbors()
+                .into_iter()
+                .filter(|&nb| map.can_traverse(prev, nb, false, false, 0))
+                .count();
+            if passable_deg <= 2 {
+                terrestrial_corridor_chokepoints += 1;
+            }
+            cursor = prev;
+        }
+    }
+
+    let semi_aquatic_shortest_path =
+        shortest_traversal_distance(map, p1_anchor, p2_anchor, false, 1);
+    let aerial_shortest_path = shortest_traversal_distance(map, p1_anchor, p2_anchor, true, 0);
+
+    let mut rot180_matches = 0usize;
+    let mut axial_matches = 0usize;
+    let mut cover_count = 0usize;
+    let mut water_count = 0usize;
+    let mut hazard_count = 0usize;
+    let mut impassable_count = 0usize;
+    let mut cliff_half_edges = 0usize;
+    let mut objective_tile_count = 0usize;
+
+    for (&h, tile) in &map.tiles {
+        let r180 = symmetric_partner(h, SymmetryMode::Rotational180);
+        if let Some(other) = map.tiles.get(&r180) {
+            if other.morphology == tile.morphology && other.elevation == tile.elevation {
+                rot180_matches += 1;
+            }
+        }
+        let amir = symmetric_partner(h, SymmetryMode::AxialMirror);
+        if let Some(other) = map.tiles.get(&amir) {
+            if other.morphology == tile.morphology && other.elevation == tile.elevation {
+                axial_matches += 1;
+            }
+        }
+        if tile.morphology.grants_ranged_cover() {
+            cover_count += 1;
+        }
+        if tile.morphology.is_water() {
+            water_count += 1;
+        }
+        if tile.morphology == Morphology::RadiationFallout {
+            hazard_count += 1;
+        }
+        if matches!(
+            tile.morphology,
+            Morphology::MountainPeak | Morphology::RavineChasm
+        ) {
+            impassable_count += 1;
+        }
+        cliff_half_edges += tile.cliff_edges.count_ones() as usize;
+        if tile.objective_tag > 0 {
+            objective_tile_count += 1;
+        }
+    }
+
+    let tournament_ready = total_tiles > 0 && terrestrial_shortest_path.is_some();
+
+    BattlefieldTopologyAudit {
+        total_tiles,
+        radius: map.radius,
+        p1_anchor: (p1_anchor.x, p1_anchor.y),
+        p2_anchor: (p2_anchor.x, p2_anchor.y),
+        axial_hq_distance: p1_anchor.unsigned_distance_to(p2_anchor),
+        terrestrial_shortest_path,
+        semi_aquatic_shortest_path,
+        aerial_shortest_path,
+        terrestrial_reachable_tiles,
+        terrestrial_corridor_chokepoints,
+        rotational_180_symmetry_pct: (rot180_matches as f64 / denom) * 100.0,
+        axial_mirror_symmetry_pct: (axial_matches as f64 / denom) * 100.0,
+        cover_tile_pct: (cover_count as f64 / denom) * 100.0,
+        water_tile_pct: (water_count as f64 / denom) * 100.0,
+        hazard_tile_pct: (hazard_count as f64 / denom) * 100.0,
+        impassable_ground_pct: (impassable_count as f64 / denom) * 100.0,
+        cliff_edge_count: cliff_half_edges / 2,
+        objective_tile_count,
+        tournament_ready,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::{generate_scenario, ScenarioId};
+
+    #[test]
+    fn topology_audit_verifies_all_five_scenarios_and_symmetry() {
+        for sid in ScenarioId::ALL {
+            let sc = generate_scenario(sid, 0x2072_0814);
+            let p1 = sc
+                .placements
+                .iter()
+                .find(|p| p.team_id == 1 && p.card_key.contains("Command Center"))
+                .map(|p| Hex::new(p.q, p.r))
+                .unwrap_or_else(|| default_base_anchors(sc.map.radius, sc.symmetry).0);
+            let p2 = sc
+                .placements
+                .iter()
+                .find(|p| p.team_id == 2 && p.card_key.contains("Command Center"))
+                .map(|p| Hex::new(p.q, p.r))
+                .unwrap_or_else(|| default_base_anchors(sc.map.radius, sc.symmetry).1);
+            let audit = audit_battlefield_topology(&sc.map, p1, p2);
+            assert!(audit.tournament_ready, "Scenario {sid:?} should be tournament_ready");
+            assert!(audit.total_tiles >= 61);
+            let t_dist = audit.terrestrial_shortest_path.expect("terrestrial path");
+            let sa_dist = audit.semi_aquatic_shortest_path.expect("semi-aquatic path");
+            let air_dist = audit.aerial_shortest_path.expect("aerial path");
+            assert!(t_dist >= audit.axial_hq_distance);
+            assert!(sa_dist <= t_dist, "Semi-aquatic path must be <= terrestrial path");
+            assert!(air_dist <= t_dist, "Aerial path must be <= terrestrial path");
+            assert!((0.0..=100.0).contains(&audit.rotational_180_symmetry_pct));
+            assert!((0.0..=100.0).contains(&audit.axial_mirror_symmetry_pct));
+        }
+    }
+
+    #[test]
+    fn topology_audit_detects_blocked_terrestrial_corridor() {
+        let mut sc = generate_scenario(ScenarioId::EmergenceSkirmish, 0x2072_0814);
+        let p1 = Hex::new(sc.placements[0].q, sc.placements[0].r);
+        let p2 = Hex::new(sc.placements[1].q, sc.placements[1].r);
+        for (&h, tile) in sc.map.tiles.iter_mut() {
+            if h.x == 0 && h != p1 && h != p2 {
+                tile.morphology = Morphology::MountainPeak;
+                tile.elevation = 3;
+            }
+        }
+        sc.map.recompute_cliff_masks();
+        let audit = audit_battlefield_topology(&sc.map, p1, p2);
+        assert!(!audit.tournament_ready);
+        assert!(audit.terrestrial_shortest_path.is_none());
+        assert!(audit.aerial_shortest_path.is_none());
+        assert!(audit.impassable_ground_pct > 0.0);
+    }
+}

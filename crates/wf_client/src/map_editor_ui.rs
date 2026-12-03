@@ -522,6 +522,69 @@ impl MapEditorStudio {
                     }
                 });
 
+                // Live Battlefield Topology & Symmetry Fairness Telemetry
+                let topo_rep = wf_sim::audit_scenario_topology(&session.scenario);
+                let topo = &topo_rep.audit;
+                ui.add_space(4.0);
+                Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(16, 26, 36, 210))
+                    .stroke(Stroke::new(1.0, Color32::from_rgb(56, 98, 128)))
+                    .corner_radius(6.0)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        let badge_color = if topo.tournament_ready {
+                            Color32::from_rgb(108, 224, 152)
+                        } else {
+                            Color32::from_rgb(245, 112, 112)
+                        };
+                        let fmt_path = |v: Option<u32>| {
+                            v.map(|n| format!("{n}"))
+                                .unwrap_or_else(|| String::from("BLK"))
+                        };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Live Topology & Fairness")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            );
+                            ui.label(
+                                RichText::new(if topo.tournament_ready {
+                                    "● READY"
+                                } else {
+                                    "● BLOCKED"
+                                })
+                                .small()
+                                .strong()
+                                .color(badge_color),
+                            );
+                        });
+                        ui.label(
+                            RichText::new(format!(
+                                "HQ Paths (T / SA / Air): {} / {} / {} steps (axial {}) | Chokes: {} | Cliffs: {}",
+                                fmt_path(topo.terrestrial_shortest_path),
+                                fmt_path(topo.semi_aquatic_shortest_path),
+                                fmt_path(topo.aerial_shortest_path),
+                                topo.axial_hq_distance,
+                                topo.terrestrial_corridor_chokepoints,
+                                topo.cliff_edge_count
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(206, 232, 246)),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "Symmetry 180°/Axial: {:.1}% / {:.1}% | Cover {:.1}% · Water {:.1}% · Haz {:.1}%",
+                                topo.rotational_180_symmetry_pct,
+                                topo.axial_mirror_symmetry_pct,
+                                topo.cover_tile_pct,
+                                topo.water_tile_pct,
+                                topo.hazard_tile_pct
+                            ))
+                            .small()
+                            .color(Color32::from_rgb(176, 212, 228)),
+                        );
+                    });
+
                 ui.add_space(6.0);
                 ui.separator();
                 ui.horizontal(|ui| {

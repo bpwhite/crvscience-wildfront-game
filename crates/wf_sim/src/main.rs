@@ -23,10 +23,11 @@ use ron::ser::{to_string_pretty, PrettyConfig};
 use wf_core::{DeckList, OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
-    audit_all_archetype_pairings, audit_deck_list, build_balance_scorecard,
-    build_tournament_deck, export_balance_scorecard_csv, export_balance_scorecard_json,
-    export_deck_audit_csv, export_deck_audit_json, export_head_to_head_csv,
-    export_head_to_head_json, export_meta_audit_csv, export_meta_audit_json,
+    audit_all_archetype_pairings, audit_deck_list, audit_scenario_topology,
+    build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
+    export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
+    export_head_to_head_csv, export_head_to_head_json, export_meta_audit_csv,
+    export_meta_audit_json, export_topology_audit_csv, export_topology_audit_json,
     run_102_round_robin, run_head_to_head_series, AiDifficulty, HeadlessMatch,
 };
 
@@ -138,6 +139,19 @@ enum Commands {
         ai: String,
         #[arg(long, default_value_t = 45)]
         max_rounds: u32,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Audit procedural hex battlefield topology, locomotion shortest paths, chokepoints, and terrain symmetry fairness
+    AuditMap {
+        #[arg(long, default_value_t = 1)]
+        scenario: u8,
+        #[arg(long, default_value_t = 0x2072_0814)]
+        seed: u64,
+        #[arg(long, default_value_t = false)]
+        all_scenarios: bool,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -444,6 +458,60 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_head_to_head_csv(cp, &rep).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported head-to-head series CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditMap {
+            scenario,
+            seed,
+            all_scenarios,
+            export_json,
+            export_csv,
+        } => {
+            let ids: Vec<ScenarioId> = if all_scenarios {
+                ScenarioId::ALL.to_vec()
+            } else {
+                vec![ScenarioId::from_index(scenario)]
+            };
+            let reports: Vec<_> = ids
+                .into_iter()
+                .map(|sid| {
+                    let sc = wf_core::generate_scenario(sid, seed);
+                    audit_scenario_topology(&sc)
+                })
+                .collect();
+            println!(
+                "=== WILDFRONT v3.4.1 BATTLEFIELD TOPOLOGY & FAIRNESS AUDIT (Seed 0x{:08X}) ===",
+                seed
+            );
+            for r in &reports {
+                let a = &r.audit;
+                let fmt_opt = |v: Option<u32>| v.map(|n| n.to_string()).unwrap_or_else(|| "BLOCKED".into());
+                println!(
+                    "  [S{}] {} | {} tiles (r={}) | Paths T/SA/Air={}/{}/{} (axial={}) | Sym 180/Ax={:.1}%/{:.1}% | Cover={:.1}% Water={:.1}% Haz={:.1}% | Cliffs={} | Ready={}",
+                    r.scenario_id,
+                    r.title,
+                    a.total_tiles,
+                    a.radius,
+                    fmt_opt(a.terrestrial_shortest_path),
+                    fmt_opt(a.semi_aquatic_shortest_path),
+                    fmt_opt(a.aerial_shortest_path),
+                    a.axial_hq_distance,
+                    a.rotational_180_symmetry_pct,
+                    a.axial_mirror_symmetry_pct,
+                    a.cover_tile_pct,
+                    a.water_tile_pct,
+                    a.hazard_tile_pct,
+                    a.cliff_edge_count,
+                    a.tournament_ready
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_topology_audit_json(jp, &reports).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported battlefield topology JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_topology_audit_csv(cp, &reports).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported battlefield topology CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {

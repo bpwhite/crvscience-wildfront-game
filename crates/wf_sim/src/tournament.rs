@@ -1338,6 +1338,144 @@ pub fn export_head_to_head_csv(
     write_export_file(path, head_to_head_to_csv(report), "head-to-head CSV")
 }
 
+/// Scenario-scoped wrapper around `wf_core::BattlefieldTopologyAudit` for CLI/GUI reporting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScenarioTopologyReport {
+    pub engine_version: String,
+    pub scenario_id: u8,
+    pub title: String,
+    pub seed: u64,
+    pub symmetry_mode: String,
+    pub audit: wf_core::BattlefieldTopologyAudit,
+}
+
+/// Runs a deterministic battlefield topology & fairness audit on a `GeneratedScenario`.
+pub fn audit_scenario_topology(sc: &wf_core::GeneratedScenario) -> ScenarioTopologyReport {
+    let (def_p1, def_p2) = wf_core::mapgen::default_base_anchors(sc.map.radius, sc.symmetry);
+    let p1 = sc
+        .placements
+        .iter()
+        .find(|p| p.team_id == 1 && p.card_key.contains("Command Center"))
+        .map(|p| hexx::Hex::new(p.q, p.r))
+        .unwrap_or(def_p1);
+    let p2 = sc
+        .placements
+        .iter()
+        .find(|p| p.team_id == 2 && p.card_key.contains("Command Center"))
+        .map(|p| hexx::Hex::new(p.q, p.r))
+        .unwrap_or(def_p2);
+
+    let audit = wf_core::audit_battlefield_topology(&sc.map, p1, p2);
+    ScenarioTopologyReport {
+        engine_version: String::from(env!("CARGO_PKG_VERSION")),
+        scenario_id: sc.scenario_id as u8,
+        title: sc.title.clone(),
+        seed: sc.seed,
+        symmetry_mode: format!("{:?}", sc.symmetry),
+        audit,
+    }
+}
+
+pub fn topology_audit_to_json(reports: &[ScenarioTopologyReport]) -> String {
+    let opt_u32 = |v: Option<u32>| match v {
+        Some(n) => n.to_string(),
+        None => String::from("null"),
+    };
+    let mut out = String::with_capacity(2048);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"engine_version\": \"{}\",\n",
+        json_escape_str(env!("CARGO_PKG_VERSION"))
+    ));
+    out.push_str(&format!("  \"scenario_count\": {},\n", reports.len()));
+    out.push_str("  \"scenarios\": [\n");
+    for (idx, r) in reports.iter().enumerate() {
+        let a = &r.audit;
+        let comma = if idx + 1 < reports.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"scenario_id\": {}, \"title\": \"{}\", \"seed\": \"0x{:08X}\", \"symmetry_mode\": \"{}\", \"total_tiles\": {}, \"radius\": {}, \"axial_hq_distance\": {}, \"terrestrial_shortest_path\": {}, \"semi_aquatic_shortest_path\": {}, \"aerial_shortest_path\": {}, \"terrestrial_reachable_tiles\": {}, \"terrestrial_corridor_chokepoints\": {}, \"rotational_180_symmetry_pct\": {:.2}, \"axial_mirror_symmetry_pct\": {:.2}, \"cover_tile_pct\": {:.2}, \"water_tile_pct\": {:.2}, \"hazard_tile_pct\": {:.2}, \"impassable_ground_pct\": {:.2}, \"cliff_edge_count\": {}, \"objective_tile_count\": {}, \"tournament_ready\": {}}}{}\n",
+            r.scenario_id,
+            json_escape_str(&r.title),
+            r.seed,
+            json_escape_str(&r.symmetry_mode),
+            a.total_tiles,
+            a.radius,
+            a.axial_hq_distance,
+            opt_u32(a.terrestrial_shortest_path),
+            opt_u32(a.semi_aquatic_shortest_path),
+            opt_u32(a.aerial_shortest_path),
+            a.terrestrial_reachable_tiles,
+            a.terrestrial_corridor_chokepoints,
+            a.rotational_180_symmetry_pct,
+            a.axial_mirror_symmetry_pct,
+            a.cover_tile_pct,
+            a.water_tile_pct,
+            a.hazard_tile_pct,
+            a.impassable_ground_pct,
+            a.cliff_edge_count,
+            a.objective_tile_count,
+            a.tournament_ready,
+            comma
+        ));
+    }
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+pub fn topology_audit_to_csv(reports: &[ScenarioTopologyReport]) -> String {
+    let opt_u32 = |v: Option<u32>| match v {
+        Some(n) => n.to_string(),
+        None => String::from("NA"),
+    };
+    let mut lines = vec![String::from(
+        "scenario_id,title,seed,symmetry_mode,total_tiles,radius,axial_hq_distance,terrestrial_shortest_path,semi_aquatic_shortest_path,aerial_shortest_path,terrestrial_reachable_tiles,terrestrial_corridor_chokepoints,rotational_180_symmetry_pct,axial_mirror_symmetry_pct,cover_tile_pct,water_tile_pct,hazard_tile_pct,impassable_ground_pct,cliff_edge_count,objective_tile_count,tournament_ready",
+    )];
+    for r in reports {
+        let a = &r.audit;
+        let clean_title = r.title.replace(',', ";");
+        lines.push(format!(
+            "{},{},0x{:08X},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{},{},{}",
+            r.scenario_id,
+            clean_title,
+            r.seed,
+            r.symmetry_mode,
+            a.total_tiles,
+            a.radius,
+            a.axial_hq_distance,
+            opt_u32(a.terrestrial_shortest_path),
+            opt_u32(a.semi_aquatic_shortest_path),
+            opt_u32(a.aerial_shortest_path),
+            a.terrestrial_reachable_tiles,
+            a.terrestrial_corridor_chokepoints,
+            a.rotational_180_symmetry_pct,
+            a.axial_mirror_symmetry_pct,
+            a.cover_tile_pct,
+            a.water_tile_pct,
+            a.hazard_tile_pct,
+            a.impassable_ground_pct,
+            a.cliff_edge_count,
+            a.objective_tile_count,
+            a.tournament_ready
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_topology_audit_json(
+    path: impl AsRef<std::path::Path>,
+    reports: &[ScenarioTopologyReport],
+) -> Result<(), String> {
+    write_export_file(path, topology_audit_to_json(reports), "topology audit JSON")
+}
+
+pub fn export_topology_audit_csv(
+    path: impl AsRef<std::path::Path>,
+    reports: &[ScenarioTopologyReport],
+) -> Result<(), String> {
+    write_export_file(path, topology_audit_to_csv(reports), "topology audit CSV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1522,5 +1660,23 @@ mod tests {
 
         let csv = head_to_head_to_csv(&r1);
         assert_eq!(csv.lines().count(), 5);
+    }
+
+    #[test]
+    fn scenario_topology_audit_json_and_csv_cover_all_five_scenarios() {
+        let reports: Vec<ScenarioTopologyReport> = ScenarioId::ALL
+            .iter()
+            .map(|&sid| {
+                let sc = wf_core::generate_scenario(sid, 0x2072_0814);
+                audit_scenario_topology(&sc)
+            })
+            .collect();
+        assert_eq!(reports.len(), 5);
+        assert!(reports.iter().all(|r| r.audit.tournament_ready));
+        let json = topology_audit_to_json(&reports);
+        assert!(json.contains("\"scenario_count\": 5"));
+        assert!(json.contains("\"rotational_180_symmetry_pct\":"));
+        let csv = topology_audit_to_csv(&reports);
+        assert_eq!(csv.lines().count(), 6);
     }
 }

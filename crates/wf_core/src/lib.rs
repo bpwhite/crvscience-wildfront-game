@@ -33,7 +33,10 @@ pub use abilities::{
     AbilityCatalog, AbilityId, AbilitySpec, FactionPassiveSpec, TriggerMode,
 };
 pub use hex_map::{BattleHexMap, Biome, HexTile, Morphology};
-pub use mapgen::{generate_procedural_map, MapGenConfig, SymmetryMode};
+pub use mapgen::{
+    audit_battlefield_topology, generate_procedural_map, shortest_traversal_distance,
+    BattlefieldTopologyAudit, MapGenConfig, SymmetryMode,
+};
 pub use scenario::{
     generate_scenario, GeneratedScenario, ScenarioId, ScenarioPlacement, VictoryCondition,
 };

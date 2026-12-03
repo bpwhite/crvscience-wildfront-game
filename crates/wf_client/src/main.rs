@@ -439,6 +439,8 @@ struct PaletteCommandResult {
     export_scorecard_csv: bool,
     export_deck_audit_json: bool,
     export_deck_audit_csv: bool,
+    export_topology_audit_json: bool,
+    export_topology_audit_csv: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -459,6 +461,8 @@ enum WfPaletteAction {
     ExportScorecardCsv,
     ExportDeckAuditJson,
     ExportDeckAuditCsv,
+    ExportTopologyAuditJson,
+    ExportTopologyAuditCsv,
 }
 
 fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction) {
@@ -479,6 +483,8 @@ fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction)
         WfPaletteAction::ExportScorecardCsv => res.export_scorecard_csv = true,
         WfPaletteAction::ExportDeckAuditJson => res.export_deck_audit_json = true,
         WfPaletteAction::ExportDeckAuditCsv => res.export_deck_audit_csv = true,
+        WfPaletteAction::ExportTopologyAuditJson => res.export_topology_audit_json = true,
+        WfPaletteAction::ExportTopologyAuditCsv => res.export_topology_audit_csv = true,
     }
 }
 
@@ -599,6 +605,16 @@ fn draw_command_palette_modal(
             "audit active p1 deck legality ehp class mix export csv",
             "[Analytics] Audit Active P1 Deck & Export (.CSV)",
             WfPaletteAction::ExportDeckAuditCsv,
+        ),
+        (
+            "audit active battlefield map topology symmetry fairness paths export json",
+            "[Analytics] Audit Active Battlefield Topology & Export (.JSON)",
+            WfPaletteAction::ExportTopologyAuditJson,
+        ),
+        (
+            "audit active battlefield map topology symmetry fairness paths export csv",
+            "[Analytics] Audit Active Battlefield Topology & Export (.CSV)",
+            WfPaletteAction::ExportTopologyAuditCsv,
         ),
     ] {
         if matches(kw) || matches(lbl) {
@@ -1598,6 +1614,32 @@ impl ApplicationHandler for WildfrontApp {
                             out_p.display()
                         )),
                         Err(e) => self.session.push_toast(format!("⚠ Deck audit export failed: {e}")),
+                    }
+                }
+                if palette_res.export_topology_audit_json {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_topology_audit.json");
+                    let rep = wf_sim::audit_scenario_topology(&self.session.scenario);
+                    match wf_sim::export_topology_audit_json(&out_p, &[rep.clone()]) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "🗺 Topology Audit (Sym 180° {:.1}%, Ready={}) saved to {}",
+                            rep.audit.rotational_180_symmetry_pct,
+                            rep.audit.tournament_ready,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Topology audit export failed: {e}")),
+                    }
+                }
+                if palette_res.export_topology_audit_csv {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_topology_audit.csv");
+                    let rep = wf_sim::audit_scenario_topology(&self.session.scenario);
+                    match wf_sim::export_topology_audit_csv(&out_p, &[rep.clone()]) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "🗺 Topology Audit CSV ({} tiles, Ready={}) saved to {}",
+                            rep.audit.total_tiles,
+                            rep.audit.tournament_ready,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Topology audit export failed: {e}")),
                     }
                 }
                 if hud_actions.open_about || menu_actions.open_about {
