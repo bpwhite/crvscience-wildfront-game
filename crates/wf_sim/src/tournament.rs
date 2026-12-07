@@ -17,10 +17,11 @@
 
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
+use wf_core::combat::{compute_exact_combat_distribution, CombatContext, CombatDistributionSummary, CombatEvalParams};
 use wf_core::mapgen::SplitMix64;
 use wf_core::{
     BioTypeCardDef, CombatClass, DeckEntry, DeckList, OrganismFaction, OriginAllegiance,
-    RosterManifest, ScenarioId,
+    RosterManifest, ScenarioId, UnitCardDef,
 };
 use crate::ai_planner::{select_best_action, AiDifficulty};
 use crate::sim_engine::HeadlessMatch;
@@ -1476,6 +1477,403 @@ pub fn export_topology_audit_csv(
     write_export_file(path, topology_audit_to_csv(reports), "topology audit CSV")
 }
 
+/// Exact analytical 36-outcome pairwise combat comparison between one P1 unit and one P2 unit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UnitMatchupRow {
+    pub p1_card_key: String,
+    pub p1_unit_name: String,
+    pub p1_cost: u16,
+    pub p2_card_key: String,
+    pub p2_unit_name: String,
+    pub p2_cost: u16,
+    pub p1_attack_mode: String,
+    pub p1_hit_prob: f64,
+    pub p1_expected_total_dmg: f64,
+    pub p1_kill_prob: f64,
+    pub p1_expected_ttk: f64,
+    pub p2_attack_mode: String,
+    pub p2_hit_prob: f64,
+    pub p2_expected_total_dmg: f64,
+    pub p2_kill_prob: f64,
+    pub p2_expected_ttk: f64,
+    pub p1_exchange_ratio: f64,
+    pub p1_favorable: bool,
+}
+
+/// Complete pairwise analytical matchup & counter-efficiency matrix between two decks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeckMatchupAudit {
+    pub schema_version: String,
+    pub engine_version: String,
+    pub p1_deck_name: String,
+    pub p2_deck_name: String,
+    pub p1_combat_units: usize,
+    pub p2_combat_units: usize,
+    pub total_pairings: usize,
+    pub p1_favorable_pairs: usize,
+    pub p2_favorable_pairs: usize,
+    pub even_pairs: usize,
+    pub p1_favorable_pct: f64,
+    pub mean_p1_expected_dmg: f64,
+    pub mean_p2_expected_dmg: f64,
+    pub mean_p1_exchange_ratio: f64,
+    pub top_p1_counter: String,
+    pub top_p2_threat: String,
+    pub pairs: Vec<UnitMatchupRow>,
+}
+
+fn evaluate_card_attack(
+    attacker: &UnitCardDef,
+    defender: &UnitCardDef,
+) -> (&'static str, CombatDistributionSummary) {
+    let base_eval = |is_melee: bool, hex_distance: u8| {
+        compute_exact_combat_distribution(CombatEvalParams {
+            attacker_str_hp: attacker.strength_hp,
+            defender_str_hp: defender.strength_hp,
+            defender_armor: defender.armor.saturating_add(defender.shield),
+            defender_effective_evade: defender.evade,
+            defender_target_locked: false,
+            defender_fortified_stacks: 0,
+            defender_burrowed: false,
+            ctx: CombatContext {
+                hex_distance,
+                is_melee,
+                attacker_can_fly: attacker.can_fly,
+                attacker_stealth_ambush: false,
+                attacker_adjacent_commander: false,
+                attacker_pack_tactics_bonus: false,
+                defender_in_rough_cover: false,
+            },
+        })
+    };
+
+    let ranged_opt = if attacker.ranged_distance > 0 {
+        let dist = attacker.ranged_distance.min(2).max(1);
+        Some(base_eval(false, dist))
+    } else {
+        None
+    };
+    let melee_opt = if attacker.melee_range > 0 {
+        Some(base_eval(true, 1))
+    } else {
+        None
+    };
+
+    match (ranged_opt, melee_opt) {
+        (Some(r), Some(m)) => {
+            if r.expected_total_damage + 1e-9 >= m.expected_total_damage {
+                ("Ranged", r)
+            } else {
+                ("Melee", m)
+            }
+        }
+        (Some(r), None) => ("Ranged", r),
+        (None, Some(m)) => ("Melee", m),
+        (None, None) => (
+            "None",
+            CombatDistributionSummary {
+                hit_threshold: 7,
+                hit_probability: 0.0,
+                expected_armor_absorbed: 0.0,
+                expected_str_damage: 0.0,
+                expected_total_damage: 0.0,
+                std_dev_str_damage: 0.0,
+                kill_probability: 0.0,
+                min_str_damage_on_hit: 0,
+                max_str_damage_on_hit: 0,
+                str_damage_pmf: vec![(0, 1.0)],
+            },
+        ),
+    }
+}
+
+fn collect_unique_combat_cards<'a>(
+    roster: &'a RosterManifest,
+    deck: &DeckList,
+) -> Vec<&'a UnitCardDef> {
+    let lookup: BTreeMap<&str, &UnitCardDef> = roster
+        .units
+        .iter()
+        .map(|u| (u.card_key.as_str(), u))
+        .collect();
+    let mut by_key: BTreeMap<&str, &UnitCardDef> = BTreeMap::new();
+    for entry in &deck.entries {
+        if entry.quantity == 0 {
+            continue;
+        }
+        if let Some(&card) = lookup.get(entry.card_key.as_str()) {
+            if !card.combat_class.is_building()
+                && (card.ranged_distance > 0 || card.melee_range > 0)
+                && card.strength_hp > 0
+            {
+                by_key.insert(card.card_key.as_str(), card);
+            }
+        }
+    }
+    by_key.into_values().collect()
+}
+
+/// Computes the exact 36-outcome analytical pairwise combat matchup & cost-adjusted exchange
+/// efficiency matrix between all unique combat units in `p1_deck` and `p2_deck`.
+pub fn audit_deck_matchup(
+    roster: &RosterManifest,
+    p1_deck: &DeckList,
+    p2_deck: &DeckList,
+) -> DeckMatchupAudit {
+    let p1_units = collect_unique_combat_cards(roster, p1_deck);
+    let p2_units = collect_unique_combat_cards(roster, p2_deck);
+    let mut pairs: Vec<UnitMatchupRow> = Vec::with_capacity(p1_units.len() * p2_units.len());
+
+    let mut p1_unit_ratio_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+    let mut p2_unit_ratio_sums: BTreeMap<String, (f64, usize)> = BTreeMap::new();
+
+    for &u1 in &p1_units {
+        for &u2 in &p2_units {
+            let (m1, d1) = evaluate_card_attack(u1, u2);
+            let (m2, d2) = evaluate_card_attack(u2, u1);
+
+            let u1_ehp = f64::from(u1.strength_hp) + f64::from(u1.armor) + f64::from(u1.shield);
+            let u2_ehp = f64::from(u2.strength_hp) + f64::from(u2.armor) + f64::from(u2.shield);
+            let p1_ttk = if d1.expected_total_damage > 1e-6 {
+                u2_ehp / d1.expected_total_damage
+            } else {
+                99.0
+            };
+            let p2_ttk = if d2.expected_total_damage > 1e-6 {
+                u1_ehp / d2.expected_total_damage
+            } else {
+                99.0
+            };
+
+            let p1_dpp = d1.expected_total_damage / f64::from(u1.deck_points.max(1));
+            let p2_dpp = d2.expected_total_damage / f64::from(u2.deck_points.max(1));
+            let ratio = if p2_dpp > 1e-9 {
+                (p1_dpp / p2_dpp).clamp(0.05, 20.0)
+            } else if p1_dpp > 1e-9 {
+                20.0
+            } else {
+                1.0
+            };
+
+            let e1 = p1_unit_ratio_sums
+                .entry(u1.unit_name.clone())
+                .or_insert((0.0, 0));
+            e1.0 += ratio;
+            e1.1 += 1;
+
+            let e2 = p2_unit_ratio_sums
+                .entry(u2.unit_name.clone())
+                .or_insert((0.0, 0));
+            e2.0 += ratio;
+            e2.1 += 1;
+
+            pairs.push(UnitMatchupRow {
+                p1_card_key: u1.card_key.clone(),
+                p1_unit_name: u1.unit_name.clone(),
+                p1_cost: u1.deck_points,
+                p2_card_key: u2.card_key.clone(),
+                p2_unit_name: u2.unit_name.clone(),
+                p2_cost: u2.deck_points,
+                p1_attack_mode: m1.to_string(),
+                p1_hit_prob: d1.hit_probability,
+                p1_expected_total_dmg: d1.expected_total_damage,
+                p1_kill_prob: d1.kill_probability,
+                p1_expected_ttk: p1_ttk,
+                p2_attack_mode: m2.to_string(),
+                p2_hit_prob: d2.hit_probability,
+                p2_expected_total_dmg: d2.expected_total_damage,
+                p2_kill_prob: d2.kill_probability,
+                p2_expected_ttk: p2_ttk,
+                p1_exchange_ratio: ratio,
+                p1_favorable: ratio > 1.0001,
+            });
+        }
+    }
+
+    pairs.sort_by(|a, b| {
+        b.p1_exchange_ratio
+            .total_cmp(&a.p1_exchange_ratio)
+            .then_with(|| a.p1_card_key.cmp(&b.p1_card_key))
+            .then_with(|| a.p2_card_key.cmp(&b.p2_card_key))
+    });
+
+    let total_pairings = pairs.len();
+    let mut p1_favorable_pairs = 0usize;
+    let mut p2_favorable_pairs = 0usize;
+    let mut even_pairs = 0usize;
+    let mut sum_p1_dmg = 0.0_f64;
+    let mut sum_p2_dmg = 0.0_f64;
+    let mut sum_ratio = 0.0_f64;
+
+    for row in &pairs {
+        if row.p1_exchange_ratio > 1.0001 {
+            p1_favorable_pairs += 1;
+        } else if row.p1_exchange_ratio < 0.9999 {
+            p2_favorable_pairs += 1;
+        } else {
+            even_pairs += 1;
+        }
+        sum_p1_dmg += row.p1_expected_total_dmg;
+        sum_p2_dmg += row.p2_expected_total_dmg;
+        sum_ratio += row.p1_exchange_ratio;
+    }
+
+    let denom = total_pairings.max(1) as f64;
+    let p1_favorable_pct = if total_pairings == 0 {
+        0.0
+    } else {
+        (p1_favorable_pairs as f64) * 100.0 / denom
+    };
+    let mean_p1_expected_dmg = sum_p1_dmg / denom;
+    let mean_p2_expected_dmg = sum_p2_dmg / denom;
+    let mean_p1_exchange_ratio = if total_pairings == 0 {
+        1.0
+    } else {
+        sum_ratio / denom
+    };
+
+    let top_p1_counter = p1_unit_ratio_sums
+        .into_iter()
+        .max_by(|(_, (s1, c1)), (_, (s2, c2))| {
+            let m1 = s1 / (*c1).max(1) as f64;
+            let m2 = s2 / (*c2).max(1) as f64;
+            m1.total_cmp(&m2)
+        })
+        .map(|(name, (s, c))| format!("{name} ({:.2}x)", s / c.max(1) as f64))
+        .unwrap_or_default();
+
+    let top_p2_threat = p2_unit_ratio_sums
+        .into_iter()
+        .min_by(|(_, (s1, c1)), (_, (s2, c2))| {
+            let m1 = s1 / (*c1).max(1) as f64;
+            let m2 = s2 / (*c2).max(1) as f64;
+            m1.total_cmp(&m2)
+        })
+        .map(|(name, (s, c))| format!("{name} ({:.2}x P1)", s / c.max(1) as f64))
+        .unwrap_or_default();
+
+    DeckMatchupAudit {
+        schema_version: "1.0".to_string(),
+        engine_version: "3.4.1".to_string(),
+        p1_deck_name: p1_deck.deck_name.clone(),
+        p2_deck_name: p2_deck.deck_name.clone(),
+        p1_combat_units: p1_units.len(),
+        p2_combat_units: p2_units.len(),
+        total_pairings,
+        p1_favorable_pairs,
+        p2_favorable_pairs,
+        even_pairs,
+        p1_favorable_pct,
+        mean_p1_expected_dmg,
+        mean_p2_expected_dmg,
+        mean_p1_exchange_ratio,
+        top_p1_counter,
+        top_p2_threat,
+        pairs,
+    }
+}
+
+pub fn matchup_audit_to_json(audit: &DeckMatchupAudit) -> String {
+    let mut out = String::with_capacity(4096);
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"schema_version\": \"{}\",\n  \"engine_version\": \"{}\",\n  \"p1_deck_name\": \"{}\",\n  \"p2_deck_name\": \"{}\",\n",
+        json_escape_str(&audit.schema_version),
+        json_escape_str(&audit.engine_version),
+        json_escape_str(&audit.p1_deck_name),
+        json_escape_str(&audit.p2_deck_name)
+    ));
+    out.push_str(&format!(
+        "  \"p1_combat_units\": {},\n  \"p2_combat_units\": {},\n  \"total_pairings\": {},\n  \"p1_favorable_pairs\": {},\n  \"p2_favorable_pairs\": {},\n  \"even_pairs\": {},\n  \"p1_favorable_pct\": {:.2},\n",
+        audit.p1_combat_units,
+        audit.p2_combat_units,
+        audit.total_pairings,
+        audit.p1_favorable_pairs,
+        audit.p2_favorable_pairs,
+        audit.even_pairs,
+        audit.p1_favorable_pct
+    ));
+    out.push_str(&format!(
+        "  \"mean_p1_expected_dmg\": {:.4},\n  \"mean_p2_expected_dmg\": {:.4},\n  \"mean_p1_exchange_ratio\": {:.4},\n  \"top_p1_counter\": \"{}\",\n  \"top_p2_threat\": \"{}\",\n",
+        audit.mean_p1_expected_dmg,
+        audit.mean_p2_expected_dmg,
+        audit.mean_p1_exchange_ratio,
+        json_escape_str(&audit.top_p1_counter),
+        json_escape_str(&audit.top_p2_threat)
+    ));
+    out.push_str("  \"pairs\": [\n");
+    for (i, r) in audit.pairs.iter().enumerate() {
+        let comma = if i + 1 < audit.pairs.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"p1_card_key\": \"{}\", \"p1_unit_name\": \"{}\", \"p1_cost\": {}, \"p2_card_key\": \"{}\", \"p2_unit_name\": \"{}\", \"p2_cost\": {}, \"p1_attack_mode\": \"{}\", \"p1_hit_prob\": {:.4}, \"p1_expected_total_dmg\": {:.4}, \"p1_kill_prob\": {:.4}, \"p1_expected_ttk\": {:.3}, \"p2_attack_mode\": \"{}\", \"p2_hit_prob\": {:.4}, \"p2_expected_total_dmg\": {:.4}, \"p2_kill_prob\": {:.4}, \"p2_expected_ttk\": {:.3}, \"p1_exchange_ratio\": {:.4}, \"p1_favorable\": {}}}{}\n",
+            json_escape_str(&r.p1_card_key),
+            json_escape_str(&r.p1_unit_name),
+            r.p1_cost,
+            json_escape_str(&r.p2_card_key),
+            json_escape_str(&r.p2_unit_name),
+            r.p2_cost,
+            json_escape_str(&r.p1_attack_mode),
+            r.p1_hit_prob,
+            r.p1_expected_total_dmg,
+            r.p1_kill_prob,
+            r.p1_expected_ttk,
+            json_escape_str(&r.p2_attack_mode),
+            r.p2_hit_prob,
+            r.p2_expected_total_dmg,
+            r.p2_kill_prob,
+            r.p2_expected_ttk,
+            r.p1_exchange_ratio,
+            r.p1_favorable,
+            comma
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+pub fn matchup_audit_to_csv(audit: &DeckMatchupAudit) -> String {
+    let mut lines = Vec::with_capacity(1 + audit.pairs.len());
+    lines.push("p1_card_key,p1_unit_name,p1_cost,p2_card_key,p2_unit_name,p2_cost,p1_attack_mode,p1_hit_prob,p1_expected_total_dmg,p1_kill_prob,p1_expected_ttk,p2_attack_mode,p2_hit_prob,p2_expected_total_dmg,p2_kill_prob,p2_expected_ttk,p1_exchange_ratio,p1_favorable".to_string());
+    for r in &audit.pairs {
+        lines.push(format!(
+            "{},{},{},{},{},{},{},{:.4},{:.4},{:.4},{:.3},{},{:.4},{:.4},{:.4},{:.3},{:.4},{}",
+            csv_escape_cell(&r.p1_card_key),
+            csv_escape_cell(&r.p1_unit_name),
+            r.p1_cost,
+            csv_escape_cell(&r.p2_card_key),
+            csv_escape_cell(&r.p2_unit_name),
+            r.p2_cost,
+            csv_escape_cell(&r.p1_attack_mode),
+            r.p1_hit_prob,
+            r.p1_expected_total_dmg,
+            r.p1_kill_prob,
+            r.p1_expected_ttk,
+            csv_escape_cell(&r.p2_attack_mode),
+            r.p2_hit_prob,
+            r.p2_expected_total_dmg,
+            r.p2_kill_prob,
+            r.p2_expected_ttk,
+            r.p1_exchange_ratio,
+            r.p1_favorable
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_matchup_audit_json(
+    path: impl AsRef<std::path::Path>,
+    audit: &DeckMatchupAudit,
+) -> Result<(), String> {
+    write_export_file(path, matchup_audit_to_json(audit), "matchup audit JSON")
+}
+
+pub fn export_matchup_audit_csv(
+    path: impl AsRef<std::path::Path>,
+    audit: &DeckMatchupAudit,
+) -> Result<(), String> {
+    write_export_file(path, matchup_audit_to_csv(audit), "matchup audit CSV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1678,5 +2076,52 @@ mod tests {
         assert!(json.contains("\"rotational_180_symmetry_pct\":"));
         let csv = topology_audit_to_csv(&reports);
         assert_eq!(csv.lines().count(), 6);
+    }
+
+    #[test]
+    fn deck_matchup_audit_is_symmetric_and_exports_json_csv() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/compiled/master_roster.ron"),
+        )
+        .expect("read master_roster.ron");
+        let roster: RosterManifest = ron::from_str(&raw).expect("parse master_roster.ron");
+
+        let d1 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Australia,
+            OrganismFaction::Mammal,
+            OrganismFaction::Bird,
+        );
+        let d2 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Africa,
+            OrganismFaction::Reptile,
+            OrganismFaction::Fish,
+        );
+
+        // Mirror matchup must be strictly symmetric
+        let mirror = audit_deck_matchup(&roster, &d1, &d1);
+        assert!(mirror.total_pairings > 0);
+        assert_eq!(mirror.p1_favorable_pairs, mirror.p2_favorable_pairs);
+        assert!((mirror.mean_p1_expected_dmg - mirror.mean_p2_expected_dmg).abs() < 1e-6);
+
+        // Cross-faction matchup
+        let cross = audit_deck_matchup(&roster, &d1, &d2);
+        assert_eq!(
+            cross.p1_favorable_pairs + cross.p2_favorable_pairs + cross.even_pairs,
+            cross.total_pairings
+        );
+        assert!(cross.mean_p1_exchange_ratio.is_finite() && cross.mean_p1_exchange_ratio > 0.0);
+        assert!(!cross.top_p1_counter.is_empty());
+        assert!(!cross.top_p2_threat.is_empty());
+
+        let json = matchup_audit_to_json(&cross);
+        assert!(json.contains("\"schema_version\": \"1.0\""));
+        assert!(json.contains("\"mean_p1_exchange_ratio\":"));
+        assert!(json.contains("\"pairs\": ["));
+
+        let csv = matchup_audit_to_csv(&cross);
+        assert_eq!(csv.lines().count(), 1 + cross.pairs.len());
     }
 }

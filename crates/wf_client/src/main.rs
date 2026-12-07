@@ -441,6 +441,8 @@ struct PaletteCommandResult {
     export_deck_audit_csv: bool,
     export_topology_audit_json: bool,
     export_topology_audit_csv: bool,
+    export_matchup_audit_json: bool,
+    export_matchup_audit_csv: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -463,6 +465,8 @@ enum WfPaletteAction {
     ExportDeckAuditCsv,
     ExportTopologyAuditJson,
     ExportTopologyAuditCsv,
+    ExportMatchupAuditJson,
+    ExportMatchupAuditCsv,
 }
 
 fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction) {
@@ -485,6 +489,8 @@ fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction)
         WfPaletteAction::ExportDeckAuditCsv => res.export_deck_audit_csv = true,
         WfPaletteAction::ExportTopologyAuditJson => res.export_topology_audit_json = true,
         WfPaletteAction::ExportTopologyAuditCsv => res.export_topology_audit_csv = true,
+        WfPaletteAction::ExportMatchupAuditJson => res.export_matchup_audit_json = true,
+        WfPaletteAction::ExportMatchupAuditCsv => res.export_matchup_audit_csv = true,
     }
 }
 
@@ -615,6 +621,16 @@ fn draw_command_palette_modal(
             "audit active battlefield map topology symmetry fairness paths export csv",
             "[Analytics] Audit Active Battlefield Topology & Export (.CSV)",
             WfPaletteAction::ExportTopologyAuditCsv,
+        ),
+        (
+            "audit active p1 vs p2 deck matchup counter matrix combat ev export json",
+            "[Analytics] Audit Active P1 vs P2 Matchup Matrix & Export (.JSON)",
+            WfPaletteAction::ExportMatchupAuditJson,
+        ),
+        (
+            "audit active p1 vs p2 deck matchup counter matrix combat ev export csv",
+            "[Analytics] Audit Active P1 vs P2 Matchup Matrix & Export (.CSV)",
+            WfPaletteAction::ExportMatchupAuditCsv,
         ),
     ] {
         if matches(kw) || matches(lbl) {
@@ -1640,6 +1656,40 @@ impl ApplicationHandler for WildfrontApp {
                             out_p.display()
                         )),
                         Err(e) => self.session.push_toast(format!("⚠ Topology audit export failed: {e}")),
+                    }
+                }
+                if palette_res.export_matchup_audit_json {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_matchup_audit.json");
+                    let audit = wf_sim::audit_deck_matchup(
+                        &self.session.roster,
+                        &self.session.decks[0],
+                        &self.session.decks[1],
+                    );
+                    match wf_sim::export_matchup_audit_json(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "⚔ Matchup Matrix (P1 Fav {:.1}%, Ratio {:.2}x) saved to {}",
+                            audit.p1_favorable_pct,
+                            audit.mean_p1_exchange_ratio,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Matchup Matrix JSON failed: {e}")),
+                    }
+                }
+                if palette_res.export_matchup_audit_csv {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_matchup_audit.csv");
+                    let audit = wf_sim::audit_deck_matchup(
+                        &self.session.roster,
+                        &self.session.decks[0],
+                        &self.session.decks[1],
+                    );
+                    match wf_sim::export_matchup_audit_csv(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "⚔ Matchup Matrix CSV ({} pairs, Top: {}) saved to {}",
+                            audit.total_pairings,
+                            audit.top_p1_counter,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Matchup Matrix CSV failed: {e}")),
                     }
                 }
                 if hud_actions.open_about || menu_actions.open_about {

@@ -23,12 +23,13 @@ use ron::ser::{to_string_pretty, PrettyConfig};
 use wf_core::{DeckList, OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
-    audit_all_archetype_pairings, audit_deck_list, audit_scenario_topology,
+    audit_all_archetype_pairings, audit_deck_list, audit_deck_matchup, audit_scenario_topology,
     build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
     export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
-    export_head_to_head_csv, export_head_to_head_json, export_meta_audit_csv,
-    export_meta_audit_json, export_topology_audit_csv, export_topology_audit_json,
-    run_102_round_robin, run_head_to_head_series, AiDifficulty, HeadlessMatch,
+    export_head_to_head_csv, export_head_to_head_json, export_matchup_audit_csv,
+    export_matchup_audit_json, export_meta_audit_csv, export_meta_audit_json,
+    export_topology_audit_csv, export_topology_audit_json, run_102_round_robin,
+    run_head_to_head_series, AiDifficulty, HeadlessMatch,
 };
 
 #[derive(Parser)]
@@ -152,6 +153,31 @@ enum Commands {
         seed: u64,
         #[arg(long, default_value_t = false)]
         all_scenarios: bool,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Compute exact 36-outcome analytical pairwise combat matchup & counter-efficiency matrix between two decks
+    AuditMatchup {
+        #[arg(long)]
+        p1_deck_ron: Option<PathBuf>,
+        #[arg(long)]
+        p2_deck_ron: Option<PathBuf>,
+        #[arg(long, default_value = "Australia")]
+        p1_origin: String,
+        #[arg(long, default_value = "Mammal")]
+        p1_primary: String,
+        #[arg(long, default_value = "Bird")]
+        p1_secondary: String,
+        #[arg(long, default_value = "Africa")]
+        p2_origin: String,
+        #[arg(long, default_value = "Reptile")]
+        p2_primary: String,
+        #[arg(long, default_value = "Fish")]
+        p2_secondary: String,
+        #[arg(long, default_value_t = 10)]
+        top: usize,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -512,6 +538,89 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_topology_audit_csv(cp, &reports).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported battlefield topology CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditMatchup {
+            p1_deck_ron,
+            p2_deck_ron,
+            p1_origin,
+            p1_primary,
+            p1_secondary,
+            p2_origin,
+            p2_primary,
+            p2_secondary,
+            top,
+            export_json,
+            export_csv,
+        } => {
+            let d1 = if let Some(ref path) = p1_deck_ron {
+                let raw = fs::read_to_string(path)?;
+                ron::from_str::<DeckList>(&raw)?
+            } else {
+                let o1 = OriginAllegiance::from_label(&p1_origin)?;
+                let b1a = OrganismFaction::from_label(&p1_primary)?;
+                let b1b = OrganismFaction::from_label(&p1_secondary)?;
+                build_tournament_deck(&roster, o1, b1a, b1b)
+            };
+            let d2 = if let Some(ref path) = p2_deck_ron {
+                let raw = fs::read_to_string(path)?;
+                ron::from_str::<DeckList>(&raw)?
+            } else {
+                let o2 = OriginAllegiance::from_label(&p2_origin)?;
+                let b2a = OrganismFaction::from_label(&p2_primary)?;
+                let b2b = OrganismFaction::from_label(&p2_secondary)?;
+                build_tournament_deck(&roster, o2, b2a, b2b)
+            };
+
+            let audit = audit_deck_matchup(&roster, &d1, &d2);
+            println!(
+                "=== WILDFRONT v3.4.1 EXACT ANALYTICAL DECK MATCHUP MATRIX ==="
+            );
+            println!(
+                "P1: {} ({} combat units) vs P2: {} ({} combat units) | {} pairings",
+                audit.p1_deck_name,
+                audit.p1_combat_units,
+                audit.p2_deck_name,
+                audit.p2_combat_units,
+                audit.total_pairings
+            );
+            println!(
+                "Favorable: P1 {} ({:.1}%) / P2 {} / Even {} | Mean EV Dmg: P1 {:.2} vs P2 {:.2} | Mean Cost-Adjusted Ratio: {:.3}x",
+                audit.p1_favorable_pairs,
+                audit.p1_favorable_pct,
+                audit.p2_favorable_pairs,
+                audit.even_pairs,
+                audit.mean_p1_expected_dmg,
+                audit.mean_p2_expected_dmg,
+                audit.mean_p1_exchange_ratio
+            );
+            println!(
+                "Top P1 Counter: {} | Top P2 Threat: {}",
+                audit.top_p1_counter, audit.top_p2_threat
+            );
+            for row in audit.pairs.iter().take(top.max(1)) {
+                println!(
+                    "  {} ({}pt) vs {} ({}pt) | P1 {} {:.2} dmg (TTK {:.2}) vs P2 {} {:.2} dmg (TTK {:.2}) | Ratio {:.2}x",
+                    row.p1_unit_name,
+                    row.p1_cost,
+                    row.p2_unit_name,
+                    row.p2_cost,
+                    row.p1_attack_mode,
+                    row.p1_expected_total_dmg,
+                    row.p1_expected_ttk,
+                    row.p2_attack_mode,
+                    row.p2_expected_total_dmg,
+                    row.p2_expected_ttk,
+                    row.p1_exchange_ratio
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_matchup_audit_json(jp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported matchup matrix JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_matchup_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported matchup matrix CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {
