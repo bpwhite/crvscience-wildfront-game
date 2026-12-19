@@ -443,6 +443,8 @@ struct PaletteCommandResult {
     export_topology_audit_csv: bool,
     export_matchup_audit_json: bool,
     export_matchup_audit_csv: bool,
+    export_timeline_audit_json: bool,
+    export_timeline_audit_csv: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -467,6 +469,8 @@ enum WfPaletteAction {
     ExportTopologyAuditCsv,
     ExportMatchupAuditJson,
     ExportMatchupAuditCsv,
+    ExportTimelineAuditJson,
+    ExportTimelineAuditCsv,
 }
 
 fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction) {
@@ -491,6 +495,8 @@ fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction)
         WfPaletteAction::ExportTopologyAuditCsv => res.export_topology_audit_csv = true,
         WfPaletteAction::ExportMatchupAuditJson => res.export_matchup_audit_json = true,
         WfPaletteAction::ExportMatchupAuditCsv => res.export_matchup_audit_csv = true,
+        WfPaletteAction::ExportTimelineAuditJson => res.export_timeline_audit_json = true,
+        WfPaletteAction::ExportTimelineAuditCsv => res.export_timeline_audit_csv = true,
     }
 }
 
@@ -631,6 +637,16 @@ fn draw_command_palette_modal(
             "audit active p1 vs p2 deck matchup counter matrix combat ev export csv",
             "[Analytics] Audit Active P1 vs P2 Matchup Matrix & Export (.CSV)",
             WfPaletteAction::ExportMatchupAuditCsv,
+        ),
+        (
+            "audit active match timeline replay tempo supply logistics export json",
+            "[Analytics] Audit Active Match Timeline & Logistics (.JSON)",
+            WfPaletteAction::ExportTimelineAuditJson,
+        ),
+        (
+            "audit active match timeline replay tempo supply logistics export csv",
+            "[Analytics] Audit Active Match Timeline & Logistics (.CSV)",
+            WfPaletteAction::ExportTimelineAuditCsv,
         ),
     ] {
         if matches(kw) || matches(lbl) {
@@ -1690,6 +1706,39 @@ impl ApplicationHandler for WildfrontApp {
                             out_p.display()
                         )),
                         Err(e) => self.session.push_toast(format!("⚠ Matchup Matrix CSV failed: {e}")),
+                    }
+                }
+                if palette_res.export_timeline_audit_json {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_timeline_logistics_audit.json");
+                    let summary = crate::replay_ui::compute_timeline_logistics_summary(
+                        &self.session.scenario.title,
+                        &self.session.timeline_frames,
+                    );
+                    match crate::replay_ui::export_timeline_logistics_json(&out_p, &summary) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📋 Timeline Logistics Audit ({} frames, Sup {:.0}%/{:.0}%) saved to {}",
+                            summary.keyframe_count,
+                            summary.p1_mean_supply_pct,
+                            summary.p2_mean_supply_pct,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Timeline audit JSON failed: {e}")),
+                    }
+                }
+                if palette_res.export_timeline_audit_csv {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_timeline_logistics_audit.csv");
+                    let summary = crate::replay_ui::compute_timeline_logistics_summary(
+                        &self.session.scenario.title,
+                        &self.session.timeline_frames,
+                    );
+                    match crate::replay_ui::export_timeline_logistics_csv(&out_p, &summary) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📋 Timeline Logistics CSV ({} frames, {} lead changes) saved to {}",
+                            summary.keyframe_count,
+                            summary.lead_changes,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Timeline audit CSV failed: {e}")),
                     }
                 }
                 if hud_actions.open_about || menu_actions.open_about {

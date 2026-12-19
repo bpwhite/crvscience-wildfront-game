@@ -23,13 +23,14 @@ use ron::ser::{to_string_pretty, PrettyConfig};
 use wf_core::{DeckList, OrganismFaction, OriginAllegiance, RosterManifest, ScenarioId};
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
-    audit_all_archetype_pairings, audit_deck_list, audit_deck_matchup, audit_scenario_topology,
-    build_balance_scorecard, build_tournament_deck, export_balance_scorecard_csv,
-    export_balance_scorecard_json, export_deck_audit_csv, export_deck_audit_json,
-    export_head_to_head_csv, export_head_to_head_json, export_matchup_audit_csv,
-    export_matchup_audit_json, export_meta_audit_csv, export_meta_audit_json,
+    audit_all_archetype_pairings, audit_deck_list, audit_deck_matchup, audit_match_replay,
+    audit_scenario_topology, build_balance_scorecard, build_tournament_deck,
+    export_balance_scorecard_csv, export_balance_scorecard_json, export_deck_audit_csv,
+    export_deck_audit_json, export_head_to_head_csv, export_head_to_head_json,
+    export_matchup_audit_csv, export_matchup_audit_json, export_meta_audit_csv,
+    export_meta_audit_json, export_replay_audit_csv, export_replay_audit_json,
     export_topology_audit_csv, export_topology_audit_json, run_102_round_robin,
-    run_head_to_head_series, AiDifficulty, HeadlessMatch,
+    run_head_to_head_series, AiDifficulty, HeadlessMatch, MatchReplayFile,
 };
 
 #[derive(Parser)]
@@ -178,6 +179,35 @@ enum Commands {
         p2_secondary: String,
         #[arg(long, default_value_t = 10)]
         top: usize,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Audit a saved `.ron` replay (or freshly simulated match) for action economy, combat tempo, Home-Supply & Control-Node readiness, and momentum swings
+    AuditReplay {
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        #[arg(long, default_value = "Australia")]
+        p1_origin: String,
+        #[arg(long, default_value = "Mammal")]
+        p1_primary: String,
+        #[arg(long, default_value = "Mammal")]
+        p1_secondary: String,
+        #[arg(long, default_value = "Africa")]
+        p2_origin: String,
+        #[arg(long, default_value = "Reptile")]
+        p2_primary: String,
+        #[arg(long, default_value = "Reptile")]
+        p2_secondary: String,
+        #[arg(long, default_value_t = 1)]
+        scenario: u8,
+        #[arg(long, default_value_t = 0x2072_0814)]
+        seed: u64,
+        #[arg(long, default_value = "veteran")]
+        ai: String,
+        #[arg(long, default_value_t = 45)]
+        max_rounds: u32,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -621,6 +651,107 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_matchup_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported matchup matrix CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditReplay {
+            replay,
+            p1_origin,
+            p1_primary,
+            p1_secondary,
+            p2_origin,
+            p2_primary,
+            p2_secondary,
+            scenario,
+            seed,
+            ai,
+            max_rounds,
+            export_json,
+            export_csv,
+        } => {
+            let replay_data: MatchReplayFile = if let Some(ref path) = replay {
+                let raw = fs::read_to_string(path)?;
+                ron::from_str::<MatchReplayFile>(&raw)?
+            } else {
+                let o1 = OriginAllegiance::from_label(&p1_origin)?;
+                let b1a = OrganismFaction::from_label(&p1_primary)?;
+                let b1b = OrganismFaction::from_label(&p1_secondary)?;
+                let o2 = OriginAllegiance::from_label(&p2_origin)?;
+                let b2a = OrganismFaction::from_label(&p2_primary)?;
+                let b2b = OrganismFaction::from_label(&p2_secondary)?;
+                let d1 = build_tournament_deck(&roster, o1, b1a, b1b);
+                let d2 = build_tournament_deck(&roster, o2, b2a, b2b);
+                let sim = play_headless_match_to_end(
+                    &roster,
+                    d1,
+                    d2,
+                    ScenarioId::from_index(scenario),
+                    seed,
+                    parse_ai(&ai),
+                    max_rounds,
+                    true,
+                );
+                sim.export_replay()
+            };
+
+            let audit = audit_match_replay(&roster, &replay_data).map_err(|e| anyhow::anyhow!(e))?;
+            println!("=== WILDFRONT v3.4.1 REPLAY TEMPO & LOGISTICS EFFICIENCY AUDIT ===");
+            println!(
+                "Scenario S{} ({}) | Seed 0x{:08X} | {} steps across {} turns | Winner P{:?} | Hash Chain Verified={}",
+                audit.scenario_id,
+                audit.scenario_title,
+                audit.seed,
+                audit.total_steps,
+                audit.total_turns,
+                audit.winner_team,
+                audit.hash_chain_verified
+            );
+            println!(
+                "P1 Action Economy ({}): {} acts ({:.2}/turn) | Deploys={} Moves={} Attacks={} ({:.2}/turn) Heals={}",
+                audit.p1_economy.deck_name,
+                audit.p1_economy.total_non_end_actions,
+                audit.p1_economy.actions_per_turn,
+                audit.p1_economy.deploys,
+                audit.p1_economy.moves,
+                audit.p1_economy.attacks,
+                audit.p1_economy.combat_tempo_attacks_per_turn,
+                audit.p1_economy.heals
+            );
+            println!(
+                "P2 Action Economy ({}): {} acts ({:.2}/turn) | Deploys={} Moves={} Attacks={} ({:.2}/turn) Heals={}",
+                audit.p2_economy.deck_name,
+                audit.p2_economy.total_non_end_actions,
+                audit.p2_economy.actions_per_turn,
+                audit.p2_economy.deploys,
+                audit.p2_economy.moves,
+                audit.p2_economy.attacks,
+                audit.p2_economy.combat_tempo_attacks_per_turn,
+                audit.p2_economy.heals
+            );
+            println!(
+                "Logistics Readiness: P1 Supply {:.1}% / Node {:.1}% (cutouts={}) | P2 Supply {:.1}% / Node {:.1}% (cutouts={})",
+                audit.p1_mean_supply_pct,
+                audit.p1_mean_node_pct,
+                audit.p1_supply_cutout_turns,
+                audit.p2_mean_supply_pct,
+                audit.p2_mean_node_pct,
+                audit.p2_supply_cutout_turns
+            );
+            println!(
+                "Momentum: Mean P1 STR Adv {:+.2} | Max Lead P1 +{} / P2 +{} | Lead Changes={} | Peak Swing {:+} STR on Turn {}",
+                audit.p1_mean_str_advantage,
+                audit.p1_max_str_lead,
+                audit.p2_max_str_lead,
+                audit.lead_changes,
+                audit.peak_swing_delta_str,
+                audit.peak_swing_turn
+            );
+            if let Some(ref jp) = export_json {
+                export_replay_audit_json(jp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported replay tempo & logistics audit JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_replay_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported replay tempo & logistics audit CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {

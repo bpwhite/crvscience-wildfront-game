@@ -18,13 +18,16 @@
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use wf_core::combat::{compute_exact_combat_distribution, CombatContext, CombatDistributionSummary, CombatEvalParams};
+use wf_core::logistics::{
+    compute_home_supply_coverage, is_within_control_node, BoardUnit, HexPos, PlayerOwner,
+};
 use wf_core::mapgen::SplitMix64;
 use wf_core::{
     BioTypeCardDef, CombatClass, DeckEntry, DeckList, OrganismFaction, OriginAllegiance,
     RosterManifest, ScenarioId, UnitCardDef,
 };
 use crate::ai_planner::{select_best_action, AiDifficulty};
-use crate::sim_engine::HeadlessMatch;
+use crate::sim_engine::{HeadlessMatch, MatchReplayFile, SimAction};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MatchSummaryRow {
@@ -1874,6 +1877,516 @@ pub fn export_matchup_audit_csv(
     write_export_file(path, matchup_audit_to_csv(audit), "matchup audit CSV")
 }
 
+/// Per-team action-economy and combat-tempo breakdown across a replayed match.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct TeamActionEconomy {
+    pub team_id: u8,
+    pub deck_name: String,
+    pub deploys: usize,
+    pub moves: usize,
+    pub attacks: usize,
+    pub heals: usize,
+    pub command_abilities: usize,
+    pub primal_surges: usize,
+    pub rests: usize,
+    pub end_turns: usize,
+    pub total_non_end_actions: usize,
+    pub actions_per_turn: f64,
+    pub combat_tempo_attacks_per_turn: f64,
+}
+
+/// Turn-level board strength, logistics coverage, and control-node readiness row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TurnLogisticsRow {
+    pub turn_number: u32,
+    pub active_team: u8,
+    pub p1_total_str: u16,
+    pub p2_total_str: u16,
+    pub str_advantage_p1: i32,
+    pub p1_units: usize,
+    pub p2_units: usize,
+    pub p1_munitions: u16,
+    pub p2_munitions: u16,
+    pub p1_supply_coverage_pct: f64,
+    pub p2_supply_coverage_pct: f64,
+    pub p1_node_coverage_pct: f64,
+    pub p2_node_coverage_pct: f64,
+    pub p1_control_nodes: usize,
+    pub p2_control_nodes: usize,
+    pub p1_obj: u16,
+    pub p2_obj: u16,
+    pub state_hash: u64,
+}
+
+/// Complete deterministic Replay Telemetry, Action-Economy & Logistics Tempo Audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReplayTempoLogisticsAudit {
+    pub schema_version: String,
+    pub engine_version: String,
+    pub scenario_id: u8,
+    pub scenario_title: String,
+    pub seed: u64,
+    pub total_steps: usize,
+    pub total_turns: u32,
+    pub winner_team: Option<u8>,
+    pub win_reason: String,
+    pub initial_state_hash: u64,
+    pub final_state_hash: u64,
+    pub hash_chain_verified: bool,
+    pub p1_economy: TeamActionEconomy,
+    pub p2_economy: TeamActionEconomy,
+    pub p1_mean_supply_pct: f64,
+    pub p2_mean_supply_pct: f64,
+    pub p1_mean_node_pct: f64,
+    pub p2_mean_node_pct: f64,
+    pub p1_supply_cutout_turns: usize,
+    pub p2_supply_cutout_turns: usize,
+    pub p1_peak_munitions: u16,
+    pub p2_peak_munitions: u16,
+    pub p1_mean_str_advantage: f64,
+    pub p1_max_str_lead: i32,
+    pub p2_max_str_lead: i32,
+    pub lead_changes: usize,
+    pub peak_swing_turn: u32,
+    pub peak_swing_delta_str: i32,
+    pub turn_rows: Vec<TurnLogisticsRow>,
+}
+
+fn sample_match_logistics_row(sim: &HeadlessMatch) -> TurnLogisticsRow {
+    let board_refs: Vec<(PlayerOwner, HexPos, &BoardUnit)> = sim
+        .entities
+        .iter()
+        .filter(|e| e.unit.current_str_hp > 0)
+        .map(|e| (PlayerOwner(e.team_id), HexPos(e.hex), &e.unit))
+        .collect();
+
+    let p1_sup_hexes = compute_home_supply_coverage(1, &board_refs);
+    let p2_sup_hexes = compute_home_supply_coverage(2, &board_refs);
+
+    let mut p1_str: u16 = 0;
+    let mut p2_str: u16 = 0;
+    let mut p1_units: usize = 0;
+    let mut p2_units: usize = 0;
+    let mut p1_mobile: usize = 0;
+    let mut p2_mobile: usize = 0;
+    let mut p1_in_sup: usize = 0;
+    let mut p2_in_sup: usize = 0;
+    let mut p1_in_node: usize = 0;
+    let mut p2_in_node: usize = 0;
+    let mut p1_nodes: usize = 0;
+    let mut p2_nodes: usize = 0;
+
+    for e in sim.entities.iter().filter(|e| e.unit.current_str_hp > 0) {
+        let is_bldg = e.card.combat_class.is_building();
+        let is_ctrl = e.unit.combat_class == CombatClass::ControlNode;
+        if e.team_id == 1 {
+            p1_str = p1_str.saturating_add(u16::from(e.unit.current_str_hp));
+            p1_units += 1;
+            if is_ctrl {
+                p1_nodes += 1;
+            }
+            if !is_bldg {
+                p1_mobile += 1;
+                if p1_sup_hexes.contains(&e.hex) {
+                    p1_in_sup += 1;
+                }
+                if is_within_control_node(1, e.unit.node_leash_range, e.hex, &board_refs) {
+                    p1_in_node += 1;
+                }
+            }
+        } else if e.team_id == 2 {
+            p2_str = p2_str.saturating_add(u16::from(e.unit.current_str_hp));
+            p2_units += 1;
+            if is_ctrl {
+                p2_nodes += 1;
+            }
+            if !is_bldg {
+                p2_mobile += 1;
+                if p2_sup_hexes.contains(&e.hex) {
+                    p2_in_sup += 1;
+                }
+                if is_within_control_node(2, e.unit.node_leash_range, e.hex, &board_refs) {
+                    p2_in_node += 1;
+                }
+            }
+        }
+    }
+
+    let pct = |num: usize, den: usize| -> f64 {
+        if den == 0 {
+            100.0
+        } else {
+            (num as f64) * 100.0 / (den as f64)
+        }
+    };
+
+    TurnLogisticsRow {
+        turn_number: sim.turn_number,
+        active_team: sim.active_team,
+        p1_total_str: p1_str,
+        p2_total_str: p2_str,
+        str_advantage_p1: i32::from(p1_str) - i32::from(p2_str),
+        p1_units,
+        p2_units,
+        p1_munitions: sim.economy.home_base_munitions.get(&1).copied().unwrap_or(0),
+        p2_munitions: sim.economy.home_base_munitions.get(&2).copied().unwrap_or(0),
+        p1_supply_coverage_pct: pct(p1_in_sup, p1_mobile),
+        p2_supply_coverage_pct: pct(p2_in_sup, p2_mobile),
+        p1_node_coverage_pct: pct(p1_in_node, p1_mobile),
+        p2_node_coverage_pct: pct(p2_in_node, p2_mobile),
+        p1_control_nodes: p1_nodes,
+        p2_control_nodes: p2_nodes,
+        p1_obj: sim.obj_progress[0],
+        p2_obj: sim.obj_progress[1],
+        state_hash: sim.compute_state_hash(),
+    }
+}
+
+/// Replays a [`MatchReplayFile`] bit-for-bit, verifies its 64-bit FNV-1a state-hash chain,
+/// and audits per-team action economy, combat tempo, Home-Supply & Control-Node readiness,
+/// lead-change dynamics, and peak single-turn momentum swings.
+pub fn audit_match_replay(
+    roster: &RosterManifest,
+    replay: &MatchReplayFile,
+) -> Result<ReplayTempoLogisticsAudit, String> {
+    let mut sim = HeadlessMatch::new(
+        roster.clone(),
+        replay.decks.clone(),
+        replay.scenario_id,
+        replay.seed,
+        false,
+    );
+    let mut hash_chain_verified = sim.initial_state_hash == replay.initial_state_hash;
+
+    let mut p1_econ = TeamActionEconomy {
+        team_id: 1,
+        deck_name: replay.decks[0].deck_name.clone(),
+        ..Default::default()
+    };
+    let mut p2_econ = TeamActionEconomy {
+        team_id: 2,
+        deck_name: replay.decks[1].deck_name.clone(),
+        ..Default::default()
+    };
+
+    let mut turn_rows: Vec<TurnLogisticsRow> = Vec::with_capacity(replay.total_turns as usize + 2);
+    turn_rows.push(sample_match_logistics_row(&sim));
+
+    for (idx, step) in replay.steps.iter().enumerate() {
+        let econ = if step.actor_team == 1 {
+            &mut p1_econ
+        } else {
+            &mut p2_econ
+        };
+        match step.action {
+            SimAction::DeployCard { .. } => {
+                econ.deploys += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::MoveUnit { .. } => {
+                econ.moves += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::AttackUnit { .. } => {
+                econ.attacks += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::FieldHeal { .. } => {
+                econ.heals += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::CommandAbility { .. } => {
+                econ.command_abilities += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::PrimalSurge { .. } => {
+                econ.primal_surges += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::RestUnit { .. } => {
+                econ.rests += 1;
+                econ.total_non_end_actions += 1;
+            }
+            SimAction::EndTurn => {
+                econ.end_turns += 1;
+            }
+        }
+
+        if !sim.apply_action(step.action.clone()) {
+            return Err(format!(
+                "Step {} ({:?}) rejected while auditing replay",
+                idx, step.action
+            ));
+        }
+        let post_hash = sim.compute_state_hash();
+        if post_hash != step.post_state_hash {
+            hash_chain_verified = false;
+        }
+        if matches!(step.action, SimAction::EndTurn) {
+            turn_rows.push(sample_match_logistics_row(&sim));
+        }
+    }
+
+    // Ensure final state is captured even if match terminated mid-turn without a trailing EndTurn
+    let final_hash = sim.compute_state_hash();
+    if turn_rows
+        .last()
+        .map(|r| r.state_hash != final_hash)
+        .unwrap_or(true)
+    {
+        turn_rows.push(sample_match_logistics_row(&sim));
+    }
+
+    let finalize_econ = |e: &mut TeamActionEconomy, fallback_turns: u32| {
+        let turns = (e.end_turns as f64).max(f64::from(fallback_turns.max(1)) * 0.5).max(1.0);
+        e.actions_per_turn = e.total_non_end_actions as f64 / turns;
+        e.combat_tempo_attacks_per_turn = e.attacks as f64 / turns;
+    };
+    finalize_econ(&mut p1_econ, sim.turn_number);
+    finalize_econ(&mut p2_econ, sim.turn_number);
+
+    let n = turn_rows.len().max(1) as f64;
+    let p1_mean_supply_pct =
+        turn_rows.iter().map(|r| r.p1_supply_coverage_pct).sum::<f64>() / n;
+    let p2_mean_supply_pct =
+        turn_rows.iter().map(|r| r.p2_supply_coverage_pct).sum::<f64>() / n;
+    let p1_mean_node_pct =
+        turn_rows.iter().map(|r| r.p1_node_coverage_pct).sum::<f64>() / n;
+    let p2_mean_node_pct =
+        turn_rows.iter().map(|r| r.p2_node_coverage_pct).sum::<f64>() / n;
+    let p1_supply_cutout_turns = turn_rows
+        .iter()
+        .filter(|r| r.p1_supply_coverage_pct < 99.9 || r.p1_node_coverage_pct < 99.9)
+        .count();
+    let p2_supply_cutout_turns = turn_rows
+        .iter()
+        .filter(|r| r.p2_supply_coverage_pct < 99.9 || r.p2_node_coverage_pct < 99.9)
+        .count();
+    let p1_peak_munitions = turn_rows.iter().map(|r| r.p1_munitions).max().unwrap_or(0);
+    let p2_peak_munitions = turn_rows.iter().map(|r| r.p2_munitions).max().unwrap_or(0);
+
+    let p1_mean_str_advantage =
+        turn_rows.iter().map(|r| f64::from(r.str_advantage_p1)).sum::<f64>() / n;
+    let p1_max_str_lead = turn_rows
+        .iter()
+        .map(|r| r.str_advantage_p1.max(0))
+        .max()
+        .unwrap_or(0);
+    let p2_max_str_lead = turn_rows
+        .iter()
+        .map(|r| (-r.str_advantage_p1).max(0))
+        .max()
+        .unwrap_or(0);
+
+    let mut lead_changes = 0usize;
+    let mut prev_sign: i8 = 0;
+    let mut peak_swing_turn = 1u32;
+    let mut peak_swing_delta_str = 0i32;
+    for (idx, row) in turn_rows.iter().enumerate() {
+        let sign: i8 = if row.str_advantage_p1 > 0 {
+            1
+        } else if row.str_advantage_p1 < 0 {
+            -1
+        } else {
+            0
+        };
+        if sign != 0 {
+            if prev_sign != 0 && sign != prev_sign {
+                lead_changes += 1;
+            }
+            prev_sign = sign;
+        }
+        if idx > 0 {
+            let delta = row.str_advantage_p1 - turn_rows[idx - 1].str_advantage_p1;
+            if delta.abs() > peak_swing_delta_str.abs() {
+                peak_swing_delta_str = delta;
+                peak_swing_turn = row.turn_number;
+            }
+        }
+    }
+
+    Ok(ReplayTempoLogisticsAudit {
+        schema_version: "1.0".to_string(),
+        engine_version: "3.4.1".to_string(),
+        scenario_id: match replay.scenario_id {
+            ScenarioId::EmergenceSkirmish => 1,
+            ScenarioId::BunkerBreakout => 2,
+            ScenarioId::BioRiverConvoy => 3,
+            ScenarioId::PelagicAtollAssault => 4,
+            ScenarioId::KingOfTheControlSpire => 5,
+        },
+        scenario_title: sim.scenario.title.clone(),
+        seed: replay.seed,
+        total_steps: replay.steps.len(),
+        total_turns: sim.turn_number,
+        winner_team: sim.winner_team.or(replay.winner_team),
+        win_reason: if !sim.win_reason.is_empty() {
+            sim.win_reason.clone()
+        } else {
+            replay.win_reason.clone()
+        },
+        initial_state_hash: replay.initial_state_hash,
+        final_state_hash: final_hash,
+        hash_chain_verified,
+        p1_economy: p1_econ,
+        p2_economy: p2_econ,
+        p1_mean_supply_pct,
+        p2_mean_supply_pct,
+        p1_mean_node_pct,
+        p2_mean_node_pct,
+        p1_supply_cutout_turns,
+        p2_supply_cutout_turns,
+        p1_peak_munitions,
+        p2_peak_munitions,
+        p1_mean_str_advantage,
+        p1_max_str_lead,
+        p2_max_str_lead,
+        lead_changes,
+        peak_swing_turn,
+        peak_swing_delta_str,
+        turn_rows,
+    })
+}
+
+pub fn replay_audit_to_json(audit: &ReplayTempoLogisticsAudit) -> String {
+    let mut out = String::with_capacity(4096);
+    let winner_json = audit
+        .winner_team
+        .map(|w| w.to_string())
+        .unwrap_or_else(|| "null".to_string());
+    let fmt_econ = |e: &TeamActionEconomy| -> String {
+        format!(
+            "{{\"team_id\": {}, \"deck_name\": \"{}\", \"deploys\": {}, \"moves\": {}, \"attacks\": {}, \"heals\": {}, \"command_abilities\": {}, \"primal_surges\": {}, \"rests\": {}, \"end_turns\": {}, \"total_non_end_actions\": {}, \"actions_per_turn\": {:.3}, \"combat_tempo_attacks_per_turn\": {:.3}}}",
+            e.team_id,
+            json_escape_str(&e.deck_name),
+            e.deploys,
+            e.moves,
+            e.attacks,
+            e.heals,
+            e.command_abilities,
+            e.primal_surges,
+            e.rests,
+            e.end_turns,
+            e.total_non_end_actions,
+            e.actions_per_turn,
+            e.combat_tempo_attacks_per_turn
+        )
+    };
+    out.push_str("{\n");
+    out.push_str(&format!(
+        "  \"schema_version\": \"{}\",\n  \"engine_version\": \"{}\",\n  \"scenario_id\": {},\n  \"scenario_title\": \"{}\",\n  \"seed\": {},\n  \"total_steps\": {},\n  \"total_turns\": {},\n  \"winner_team\": {},\n  \"win_reason\": \"{}\",\n",
+        json_escape_str(&audit.schema_version),
+        json_escape_str(&audit.engine_version),
+        audit.scenario_id,
+        json_escape_str(&audit.scenario_title),
+        audit.seed,
+        audit.total_steps,
+        audit.total_turns,
+        winner_json,
+        json_escape_str(&audit.win_reason)
+    ));
+    out.push_str(&format!(
+        "  \"initial_state_hash\": \"0x{:016X}\",\n  \"final_state_hash\": \"0x{:016X}\",\n  \"hash_chain_verified\": {},\n",
+        audit.initial_state_hash, audit.final_state_hash, audit.hash_chain_verified
+    ));
+    out.push_str(&format!(
+        "  \"p1_economy\": {},\n  \"p2_economy\": {},\n",
+        fmt_econ(&audit.p1_economy),
+        fmt_econ(&audit.p2_economy)
+    ));
+    out.push_str(&format!(
+        "  \"p1_mean_supply_pct\": {:.2},\n  \"p2_mean_supply_pct\": {:.2},\n  \"p1_mean_node_pct\": {:.2},\n  \"p2_mean_node_pct\": {:.2},\n  \"p1_supply_cutout_turns\": {},\n  \"p2_supply_cutout_turns\": {},\n  \"p1_peak_munitions\": {},\n  \"p2_peak_munitions\": {},\n",
+        audit.p1_mean_supply_pct,
+        audit.p2_mean_supply_pct,
+        audit.p1_mean_node_pct,
+        audit.p2_mean_node_pct,
+        audit.p1_supply_cutout_turns,
+        audit.p2_supply_cutout_turns,
+        audit.p1_peak_munitions,
+        audit.p2_peak_munitions
+    ));
+    out.push_str(&format!(
+        "  \"p1_mean_str_advantage\": {:.3},\n  \"p1_max_str_lead\": {},\n  \"p2_max_str_lead\": {},\n  \"lead_changes\": {},\n  \"peak_swing_turn\": {},\n  \"peak_swing_delta_str\": {},\n",
+        audit.p1_mean_str_advantage,
+        audit.p1_max_str_lead,
+        audit.p2_max_str_lead,
+        audit.lead_changes,
+        audit.peak_swing_turn,
+        audit.peak_swing_delta_str
+    ));
+    out.push_str("  \"turn_rows\": [\n");
+    for (i, r) in audit.turn_rows.iter().enumerate() {
+        let comma = if i + 1 < audit.turn_rows.len() { "," } else { "" };
+        out.push_str(&format!(
+            "    {{\"turn_number\": {}, \"active_team\": {}, \"p1_total_str\": {}, \"p2_total_str\": {}, \"str_advantage_p1\": {}, \"p1_units\": {}, \"p2_units\": {}, \"p1_munitions\": {}, \"p2_munitions\": {}, \"p1_supply_coverage_pct\": {:.2}, \"p2_supply_coverage_pct\": {:.2}, \"p1_node_coverage_pct\": {:.2}, \"p2_node_coverage_pct\": {:.2}, \"p1_control_nodes\": {}, \"p2_control_nodes\": {}, \"p1_obj\": {}, \"p2_obj\": {}, \"state_hash\": \"0x{:016X}\"}}{}\n",
+            r.turn_number,
+            r.active_team,
+            r.p1_total_str,
+            r.p2_total_str,
+            r.str_advantage_p1,
+            r.p1_units,
+            r.p2_units,
+            r.p1_munitions,
+            r.p2_munitions,
+            r.p1_supply_coverage_pct,
+            r.p2_supply_coverage_pct,
+            r.p1_node_coverage_pct,
+            r.p2_node_coverage_pct,
+            r.p1_control_nodes,
+            r.p2_control_nodes,
+            r.p1_obj,
+            r.p2_obj,
+            r.state_hash,
+            comma
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
+}
+
+pub fn replay_audit_to_csv(audit: &ReplayTempoLogisticsAudit) -> String {
+    let mut lines = Vec::with_capacity(1 + audit.turn_rows.len());
+    lines.push("turn_number,active_team,p1_total_str,p2_total_str,str_advantage_p1,p1_units,p2_units,p1_munitions,p2_munitions,p1_supply_coverage_pct,p2_supply_coverage_pct,p1_node_coverage_pct,p2_node_coverage_pct,p1_control_nodes,p2_control_nodes,p1_obj,p2_obj,state_hash".to_string());
+    for r in &audit.turn_rows {
+        lines.push(format!(
+            "{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.2},{:.2},{},{},{},{},0x{:016X}",
+            r.turn_number,
+            r.active_team,
+            r.p1_total_str,
+            r.p2_total_str,
+            r.str_advantage_p1,
+            r.p1_units,
+            r.p2_units,
+            r.p1_munitions,
+            r.p2_munitions,
+            r.p1_supply_coverage_pct,
+            r.p2_supply_coverage_pct,
+            r.p1_node_coverage_pct,
+            r.p2_node_coverage_pct,
+            r.p1_control_nodes,
+            r.p2_control_nodes,
+            r.p1_obj,
+            r.p2_obj,
+            r.state_hash
+        ));
+    }
+    lines.join("\n") + "\n"
+}
+
+pub fn export_replay_audit_json(
+    path: impl AsRef<std::path::Path>,
+    audit: &ReplayTempoLogisticsAudit,
+) -> Result<(), String> {
+    write_export_file(path, replay_audit_to_json(audit), "replay audit JSON")
+}
+
+pub fn export_replay_audit_csv(
+    path: impl AsRef<std::path::Path>,
+    audit: &ReplayTempoLogisticsAudit,
+) -> Result<(), String> {
+    write_export_file(path, replay_audit_to_csv(audit), "replay audit CSV")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2123,5 +2636,63 @@ mod tests {
 
         let csv = matchup_audit_to_csv(&cross);
         assert_eq!(csv.lines().count(), 1 + cross.pairs.len());
+    }
+
+    #[test]
+    fn replay_tempo_logistics_audit_verifies_hash_chain_and_exports_json_csv() {
+        let raw = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../assets/compiled/master_roster.ron"),
+        )
+        .expect("read master_roster.ron");
+        let roster: RosterManifest = ron::from_str(&raw).expect("parse master_roster.ron");
+
+        let d1 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Australia,
+            OrganismFaction::Mammal,
+            OrganismFaction::Mammal,
+        );
+        let d2 = build_tournament_deck(
+            &roster,
+            OriginAllegiance::Africa,
+            OrganismFaction::Reptile,
+            OrganismFaction::Reptile,
+        );
+        let sim = play_headless_match_to_end(
+            &roster,
+            d1,
+            d2,
+            ScenarioId::from_index(1),
+            0x2072_0911,
+            AiDifficulty::Recruit,
+            18,
+            true,
+        );
+        let replay = sim.export_replay();
+        let audit = audit_match_replay(&roster, &replay).expect("audit replay");
+
+        assert!(audit.hash_chain_verified);
+        assert_eq!(audit.total_steps, replay.steps.len());
+        assert!(!audit.turn_rows.is_empty());
+        assert_eq!(
+            audit.p1_economy.total_non_end_actions
+                + audit.p1_economy.end_turns
+                + audit.p2_economy.total_non_end_actions
+                + audit.p2_economy.end_turns,
+            replay.steps.len()
+        );
+        assert!((0.0..=100.0).contains(&audit.p1_mean_supply_pct));
+        assert!((0.0..=100.0).contains(&audit.p2_mean_supply_pct));
+        assert!((0.0..=100.0).contains(&audit.p1_mean_node_pct));
+        assert!((0.0..=100.0).contains(&audit.p2_mean_node_pct));
+
+        let json = replay_audit_to_json(&audit);
+        assert!(json.contains("\"hash_chain_verified\": true"));
+        assert!(json.contains("\"p1_economy\":"));
+        assert!(json.contains("\"turn_rows\": ["));
+
+        let csv = replay_audit_to_csv(&audit);
+        assert_eq!(csv.lines().count(), 1 + audit.turn_rows.len());
     }
 }
