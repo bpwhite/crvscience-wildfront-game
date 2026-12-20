@@ -178,6 +178,53 @@ impl DatabaseManagerStudio {
                                 .small()
                                 .color(Color32::from_rgb(168, 204, 218)),
                         );
+                        if ui
+                            .small_button("📊 Audit CSV")
+                            .on_hover_text("Export 152-card OLS cost-utility econometrics & per-class Pareto frontier audit to CSV.")
+                            .clicked()
+                        {
+                            let audit = wf_sim::audit_roster_economy(roster, None, None);
+                            let out_p = writable_app_path("reports/wildfront_roster_econometrics.csv");
+                            match wf_sim::export_roster_audit_csv(&out_p, &audit) {
+                                Ok(()) => {
+                                    self.db_status_msg = format!(
+                                        "✓ Roster Audit CSV (r={:.5}, {}/{} Pareto) -> {}",
+                                        audit.pearson_r,
+                                        audit.pareto_optimal_total,
+                                        audit.card_count,
+                                        out_p.display()
+                                    );
+                                    audio.play_ui(SfxCue::BioHealChime);
+                                }
+                                Err(e) => {
+                                    self.db_status_msg = format!("⚠ Roster audit CSV error: {e}");
+                                }
+                            }
+                        }
+                        if ui
+                            .small_button("📊 Audit JSON")
+                            .on_hover_text("Export 152-card OLS cost-utility econometrics, Pareto frontier & lineage entropy audit to JSON.")
+                            .clicked()
+                        {
+                            let audit = wf_sim::audit_roster_economy(roster, None, None);
+                            let out_p = writable_app_path("reports/wildfront_roster_econometrics.json");
+                            match wf_sim::export_roster_audit_json(&out_p, &audit) {
+                                Ok(()) => {
+                                    self.db_status_msg = format!(
+                                        "✓ Roster Audit JSON (r={:.5}, RMSE={:.2}, {}/{} Pareto) -> {}",
+                                        audit.pearson_r,
+                                        audit.residual_rmse,
+                                        audit.pareto_optimal_total,
+                                        audit.card_count,
+                                        out_p.display()
+                                    );
+                                    audio.play_ui(SfxCue::BioHealChime);
+                                }
+                                Err(e) => {
+                                    self.db_status_msg = format!("⚠ Roster audit JSON error: {e}");
+                                }
+                            }
+                        }
                         if ui.small_button("💾 Export .RON").clicked() {
                             if let Some(out_p) = rfd::FileDialog::new()
                                 .set_title("Export WildFront Master Roster (.RON)")

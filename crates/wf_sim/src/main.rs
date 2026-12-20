@@ -24,13 +24,14 @@ use wf_core::{DeckList, OrganismFaction, OriginAllegiance, RosterManifest, Scena
 use wf_sim::tournament::play_headless_match_to_end;
 use wf_sim::{
     audit_all_archetype_pairings, audit_deck_list, audit_deck_matchup, audit_match_replay,
-    audit_scenario_topology, build_balance_scorecard, build_tournament_deck,
+    audit_roster_economy, audit_scenario_topology, build_balance_scorecard, build_tournament_deck,
     export_balance_scorecard_csv, export_balance_scorecard_json, export_deck_audit_csv,
     export_deck_audit_json, export_head_to_head_csv, export_head_to_head_json,
     export_matchup_audit_csv, export_matchup_audit_json, export_meta_audit_csv,
     export_meta_audit_json, export_replay_audit_csv, export_replay_audit_json,
-    export_topology_audit_csv, export_topology_audit_json, run_102_round_robin,
-    run_head_to_head_series, AiDifficulty, HeadlessMatch, MatchReplayFile,
+    export_roster_audit_csv, export_roster_audit_json, export_topology_audit_csv,
+    export_topology_audit_json, run_102_round_robin, run_head_to_head_series, AiDifficulty,
+    HeadlessMatch, MatchReplayFile,
 };
 
 #[derive(Parser)]
@@ -208,6 +209,19 @@ enum Commands {
         ai: String,
         #[arg(long, default_value_t = 45)]
         max_rounds: u32,
+        #[arg(long)]
+        export_json: Option<PathBuf>,
+        #[arg(long)]
+        export_csv: Option<PathBuf>,
+    },
+    /// Audit the master roster for OLS cost-vs-utility regression residuals, per-class Pareto frontier, and lineage/continent diversity
+    AuditRoster {
+        #[arg(long)]
+        origin: Option<String>,
+        #[arg(long)]
+        lineage: Option<String>,
+        #[arg(long, default_value_t = 8)]
+        top_outliers: usize,
         #[arg(long)]
         export_json: Option<PathBuf>,
         #[arg(long)]
@@ -752,6 +766,74 @@ fn main() -> Result<()> {
             if let Some(ref cp) = export_csv {
                 export_replay_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
                 println!("[wf_sim] Exported replay tempo & logistics audit CSV to {}", cp.display());
+            }
+        }
+        Commands::AuditRoster {
+            origin,
+            lineage,
+            top_outliers,
+            export_json,
+            export_csv,
+        } => {
+            let filter_origin = match origin {
+                Some(ref s) => Some(OriginAllegiance::from_label(s)?),
+                None => None,
+            };
+            let filter_lineage = match lineage {
+                Some(ref s) => Some(OrganismFaction::from_label(s)?),
+                None => None,
+            };
+            let audit = audit_roster_economy(&roster, filter_origin, filter_lineage);
+            println!("=== WILDFRONT v3.4.1 ROSTER ECONOMETRIC & PARETO EFFICIENCY AUDIT ===");
+            println!(
+                "Cards={} | OLS Cost = {:+.3} + {:.4}*Utility | Pearson r={:.6} (R^2={:.6}) | RMSE={:.3} MAE={:.3}",
+                audit.card_count,
+                audit.ols_intercept,
+                audit.ols_slope,
+                audit.pearson_r,
+                audit.r_squared,
+                audit.residual_rmse,
+                audit.residual_mae
+            );
+            println!(
+                "Pricing Tiers: Underpriced={} | Fair={} | Overpriced={} | Class-Pareto Cards={}/{} | Class Entropy={:.3} bits",
+                audit.underpriced_count,
+                audit.fair_priced_count,
+                audit.overpriced_count,
+                audit.pareto_optimal_total,
+                audit.card_count,
+                audit.roster_class_entropy_bits
+            );
+            println!(
+                "Mean EHP/pt={:.3} | Mean Offense/pt={:.3} | Most Underpriced={} | Most Overpriced={}",
+                audit.mean_ehp_per_pt,
+                audit.mean_offense_per_pt,
+                audit.most_underpriced_card,
+                audit.most_overpriced_card
+            );
+            println!("Top {} Cost-Utility Residual Outliers:", top_outliers.min(audit.cards.len()));
+            for c in audit.cards.iter().take(top_outliers) {
+                println!(
+                    "  {:<28} [{:<10} / {:<12}] Pts={:>2} Pred={:>5.2} z={:+5.2} ({:<11}) EHP/pt={:.2} Off/pt={:.3} Pareto={}",
+                    c.card_key,
+                    c.faction,
+                    c.combat_class,
+                    c.deck_points,
+                    c.predicted_points,
+                    c.residual_z_score,
+                    c.valuation_tier,
+                    c.ehp_per_pt,
+                    c.offense_per_pt,
+                    c.pareto_optimal_in_class
+                );
+            }
+            if let Some(ref jp) = export_json {
+                export_roster_audit_json(jp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported roster econometrics audit JSON to {}", jp.display());
+            }
+            if let Some(ref cp) = export_csv {
+                export_roster_audit_csv(cp, &audit).map_err(|e| anyhow::anyhow!(e))?;
+                println!("[wf_sim] Exported roster econometrics audit CSV to {}", cp.display());
             }
         }
         Commands::VerifyReplay { replay_path } => {

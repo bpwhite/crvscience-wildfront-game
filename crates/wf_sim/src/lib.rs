@@ -20,11 +20,17 @@
 //! for *Wildfront Battlegrounds* (`v3.4.0`).
 
 pub mod ai_planner;
+pub mod roster_audit;
 pub mod sim_engine;
 pub mod tournament;
 
 pub use ai_planner::{
     compute_attack_ev, evaluate_board, select_best_action, AiDifficulty, AttackEvSummary,
+};
+pub use roster_audit::{
+    audit_roster_economy, card_benchmark_expected_damage, card_weighted_utility,
+    export_roster_audit_csv, export_roster_audit_json, roster_audit_to_csv, roster_audit_to_json,
+    CardEconometricRow, ContinentEconomyRow, LineageEconomyRow, RosterEconometricAudit,
 };
 pub use sim_engine::{
     HeadlessMatch, MatchReplayFile, RecordedActionStep, SimAction, SimEntity, TurnTelemetryPoint,

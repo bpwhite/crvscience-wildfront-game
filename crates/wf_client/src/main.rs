@@ -445,6 +445,8 @@ struct PaletteCommandResult {
     export_matchup_audit_csv: bool,
     export_timeline_audit_json: bool,
     export_timeline_audit_csv: bool,
+    export_roster_audit_json: bool,
+    export_roster_audit_csv: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -471,6 +473,8 @@ enum WfPaletteAction {
     ExportMatchupAuditCsv,
     ExportTimelineAuditJson,
     ExportTimelineAuditCsv,
+    ExportRosterAuditJson,
+    ExportRosterAuditCsv,
 }
 
 fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction) {
@@ -497,6 +501,8 @@ fn apply_wf_palette_action(res: &mut PaletteCommandResult, act: WfPaletteAction)
         WfPaletteAction::ExportMatchupAuditCsv => res.export_matchup_audit_csv = true,
         WfPaletteAction::ExportTimelineAuditJson => res.export_timeline_audit_json = true,
         WfPaletteAction::ExportTimelineAuditCsv => res.export_timeline_audit_csv = true,
+        WfPaletteAction::ExportRosterAuditJson => res.export_roster_audit_json = true,
+        WfPaletteAction::ExportRosterAuditCsv => res.export_roster_audit_csv = true,
     }
 }
 
@@ -647,6 +653,16 @@ fn draw_command_palette_modal(
             "audit active match timeline replay tempo supply logistics export csv",
             "[Analytics] Audit Active Match Timeline & Logistics (.CSV)",
             WfPaletteAction::ExportTimelineAuditCsv,
+        ),
+        (
+            "audit roster econometrics ols cost utility pareto frontier lineage entropy export json",
+            "[Analytics] Audit 152-Card Roster Econometrics & Pareto Frontier (.JSON)",
+            WfPaletteAction::ExportRosterAuditJson,
+        ),
+        (
+            "audit roster econometrics ols cost utility pareto frontier lineage entropy export csv",
+            "[Analytics] Audit 152-Card Roster Econometrics & Pareto Frontier (.CSV)",
+            WfPaletteAction::ExportRosterAuditCsv,
         ),
     ] {
         if matches(kw) || matches(lbl) {
@@ -1739,6 +1755,34 @@ impl ApplicationHandler for WildfrontApp {
                             out_p.display()
                         )),
                         Err(e) => self.session.push_toast(format!("⚠ Timeline audit CSV failed: {e}")),
+                    }
+                }
+                if palette_res.export_roster_audit_json {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_roster_econometrics.json");
+                    let audit = wf_sim::audit_roster_economy(&self.session.roster, None, None);
+                    match wf_sim::export_roster_audit_json(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📊 Roster Econometrics JSON (r={:.5}, {}/{} Pareto) saved to {}",
+                            audit.pearson_r,
+                            audit.pareto_optimal_total,
+                            audit.card_count,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Roster audit JSON failed: {e}")),
+                    }
+                }
+                if palette_res.export_roster_audit_csv {
+                    let out_p = crate::paths::writable_app_path("reports/wildfront_roster_econometrics.csv");
+                    let audit = wf_sim::audit_roster_economy(&self.session.roster, None, None);
+                    match wf_sim::export_roster_audit_csv(&out_p, &audit) {
+                        Ok(()) => self.session.push_toast(format!(
+                            "📊 Roster Econometrics CSV (r={:.5}, {}/{} Pareto) saved to {}",
+                            audit.pearson_r,
+                            audit.pareto_optimal_total,
+                            audit.card_count,
+                            out_p.display()
+                        )),
+                        Err(e) => self.session.push_toast(format!("⚠ Roster audit CSV failed: {e}")),
                     }
                 }
                 if hud_actions.open_about || menu_actions.open_about {
